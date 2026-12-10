@@ -207,6 +207,422 @@
   });
 
   // ==========================================
+  // 0B. AUTH ADAPTER & CRYPTO HELPERS (ADR-003)
+  // ==========================================
+  const STORAGE_KEY_SESSION = 'dadwork_auth_session_v1';
+  const STORAGE_KEY_FAMILY = 'dadwork_family_account_v1';
+  const STORAGE_KEY_FIREBASE = 'dadwork_firebase_config';
+  const STORAGE_KEY_THROTTLE = 'dadwork_auth_throttle_v1';
+
+  function generateRandomHex(byteLen = 16) {
+    if (!window.crypto || !window.crypto.getRandomValues) {
+      throw new Error('Secure Web Crypto API is required.');
+    }
+    const bytes = new Uint8Array(byteLen);
+    window.crypto.getRandomValues(bytes);
+    return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function generateFamilyCode() {
+    if (!window.crypto || !window.crypto.getRandomValues) {
+      throw new Error('Secure Web Crypto API is required.');
+    }
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    const bytes = new Uint8Array(4);
+    window.crypto.getRandomValues(bytes);
+    const suffix = Array.from(bytes, b => chars[b % chars.length]).join('');
+    return `DAD-${suffix}`;
+  }
+
+  async function sha256SaltedHex(salt, secret) {
+    if (!window.crypto || !window.crypto.subtle) {
+      throw new Error('Web Crypto subtle digest is unavailable in this browser context.');
+    }
+    const encoder = new TextEncoder();
+    const data = encoder.encode(`${salt}:${secret}`);
+    const digest = await window.crypto.subtle.digest('SHA-256', data);
+    return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function constantTimeEqual(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+    let diff = 0;
+    for (let i = 0; i < a.length; i++) {
+      diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+    }
+    return diff === 0;
+  }
+
+  function maskEmail(email) {
+    const clean = String(email || '').trim();
+    const parts = clean.split('@');
+    if (parts.length !== 2) return 'parent@family';
+    const local = parts[0];
+    const shown = local.length > 2 ? `${local.slice(0, 2)}***` : `${local.slice(0, 1)}***`;
+    return `${shown}@${parts[1]}`;
+  }
+
+  function checkAuthThrottle(key) {
+    try {
+      const raw = JSON.parse(localStorage.getItem(STORAGE_KEY_THROTTLE) || '{}');
+      const rec = raw[key];
+      if (rec && rec.lockedUntil && Date.now() < rec.lockedUntil) {
+        const secs = Math.ceil((rec.lockedUntil - Date.now()) / 1000);
+        throw new Error(`Too many failed attempts. Please wait ${secs}s and try again.`);
+      }
+    } catch (e) {
+      if (e.message && e.message.startsWith('Too many failed attempts')) throw e;
+    }
+  }
+
+  function recordAuthFailure(key) {
+    try {
+      const raw = JSON.parse(localStorage.getItem(STORAGE_KEY_THROTTLE) || '{}');
+      const rec = raw[key] || { count: 0, lockedUntil: 0 };
+      rec.count += 1;
+      if (rec.count >= 5) {
+        rec.lockedUntil = Date.now() + 30000;
+        rec.count = 0;
+      }
+      raw[key] = rec;
+      localStorage.setItem(STORAGE_KEY_THROTTLE, JSON.stringify(raw));
+    } catch (e) {}
+  }
+
+  function clearAuthFailure(key) {
+    try {
+      const raw = JSON.parse(localStorage.getItem(STORAGE_KEY_THROTTLE) || '{}');
+      delete raw[key];
+      localStorage.setItem(STORAGE_KEY_THROTTLE, JSON.stringify(raw));
+    } catch (e) {}
+  }
+
+  const FirebaseAuthAdapter = {
+    getConfig() {
+      try {
+        const raw = JSON.parse(localStorage.getItem(STORAGE_KEY_FIREBASE) || 'null');
+        if (raw && typeof raw.apiKey === 'string' && typeof raw.projectId === 'string' && raw.apiKey.trim() && raw.projectId.trim()) {
+          return {
+            apiKey: raw.apiKey.trim(),
+            authDomain: String(raw.authDomain || `${raw.projectId.trim()}.firebaseapp.com`).trim(),
+            projectId: raw.projectId.trim(),
+            appId: String(raw.appId || '').trim()
+          };
+        }
+      } catch (e) {}
+      return null;
+    },
+
+    saveConfig(cfg) {
+      if (!cfg || !cfg.apiKey || !cfg.projectId) {
+        throw new Error('Firebase Web API Key and Project ID are required.');
+      }
+      if (cfg.private_key || cfg.privateKey || cfg.client_email || cfg.private_key_id || cfg.type === 'service_account') {
+        throw new Error('Security Block: Never paste Firebase Service Account private keys into the browser!');
+      }
+      const rawStrings = [cfg.apiKey, cfg.projectId, cfg.authDomain, cfg.appId].map(v => String(v || ''));
+      if (rawStrings.some(v => /BEGIN\s+(?:RSA\s+)?PRIVATE\s+KEY|"private_key"|"client_email"|"service_account"|gserviceaccount\.com/i.test(v))) {
+        throw new Error('Security Block: Detected service account or private key material. Only paste public Firebase Web App config.');
+      }
+      const clean = {
+        apiKey: String(cfg.apiKey).trim(),
+        authDomain: String(cfg.authDomain || `${String(cfg.projectId).trim()}.firebaseapp.com`).trim(),
+        projectId: String(cfg.projectId).trim(),
+        appId: String(cfg.appId || '').trim()
+      };
+      localStorage.setItem(STORAGE_KEY_FIREBASE, JSON.stringify(clean));
+      return clean;
+    },
+
+    clearConfig() {
+      localStorage.removeItem(STORAGE_KEY_FIREBASE);
+    },
+
+    async signUpParent(email, password) {
+      const cfg = this.getConfig();
+      if (!cfg) throw new Error('Firebase config not set.');
+      const res = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=${encodeURIComponent(cfg.apiKey)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password, returnSecureToken: true })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(sanitizeErrorMessage(data?.error?.message || 'Firebase Sign Up failed.'));
+      return { uid: data.localId, email: data.email || email, idToken: data.idToken };
+    },
+
+    async signInParent(email, password) {
+      const cfg = this.getConfig();
+      if (!cfg) throw new Error('Firebase config not set.');
+      const res = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(cfg.apiKey)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password, returnSecureToken: true })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(sanitizeErrorMessage(data?.error?.message || 'Firebase Sign In failed.'));
+      return { uid: data.localId, email: data.email || email, idToken: data.idToken };
+    }
+  };
+
+  const LocalDemoAuthProvider = {
+    getFamilyAccount() {
+      try {
+        const raw = JSON.parse(localStorage.getItem(STORAGE_KEY_FAMILY) || 'null');
+        if (raw && raw.familyCode && raw.students) return raw;
+      } catch (e) {}
+      return null;
+    },
+
+    saveFamilyAccount(acct) {
+      localStorage.setItem(STORAGE_KEY_FAMILY, JSON.stringify(acct));
+    },
+
+    async signUpParent({ email, password, confirmAdult, esName, msName, esPin, msPin }) {
+      if (!confirmAdult) throw new Error('Please confirm you are a parent or legal guardian (18+).');
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        throw new Error('Please enter a valid parent email address.');
+      }
+      if (!password || String(password).length < 8) {
+        throw new Error('Parent password must be at least 8 characters.');
+      }
+      const cleanEsPin = String(esPin || '1111').trim();
+      const cleanMsPin = String(msPin || '2222').trim();
+      if (!/^\d{4}$/.test(cleanEsPin) || !/^\d{4}$/.test(cleanMsPin)) {
+        throw new Error('Student PINs must each be exactly 4 digits.');
+      }
+
+      const salt = generateRandomHex(16);
+      const emailHash = await sha256SaltedHex(salt, cleanEmail);
+      const passwordHash = await sha256SaltedHex(salt, password);
+      const esPinHash = await sha256SaltedHex(salt, cleanEsPin);
+      const msPinHash = await sha256SaltedHex(salt, cleanMsPin);
+      const familyCode = generateFamilyCode();
+
+      const fbConfig = FirebaseAuthAdapter.getConfig();
+      let provider = 'local';
+      if (fbConfig) {
+        await FirebaseAuthAdapter.signUpParent(cleanEmail, password);
+        provider = 'firebase';
+      }
+
+      const family = {
+        familyCode,
+        salt,
+        emailHash,
+        emailMasked: maskEmail(cleanEmail),
+        passwordHash,
+        provider,
+        students: {
+          student_es: { pinHash: esPinHash, gradeBand: 'Elementary School' },
+          student_ms: { pinHash: msPinHash, gradeBand: 'Middle School' }
+        },
+        createdAt: new Date().toISOString()
+      };
+      this.saveFamilyAccount(family);
+
+      if (esName && esName.trim()) setProfileDisplayName('student_es', esName.trim());
+      if (msName && msName.trim()) setProfileDisplayName('student_ms', msName.trim());
+
+      const session = {
+        role: 'parent',
+        studentId: 'student_es',
+        familyCode,
+        provider,
+        emailMasked: family.emailMasked,
+        createdAt: new Date().toISOString()
+      };
+      localStorage.setItem(STORAGE_KEY_SESSION, JSON.stringify(session));
+      return session;
+    },
+
+    async signInParent({ email, password }) {
+      checkAuthThrottle('parent');
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      if (!cleanEmail || !password) {
+        throw new Error('Please enter your parent email and password.');
+      }
+
+      const fbConfig = FirebaseAuthAdapter.getConfig();
+      const family = this.getFamilyAccount();
+
+      if (fbConfig) {
+        try {
+          const fbRes = await FirebaseAuthAdapter.signInParent(cleanEmail, password);
+          clearAuthFailure('parent');
+          const familyCode = family?.familyCode || generateFamilyCode();
+          const session = {
+            role: 'parent',
+            studentId: 'student_es',
+            familyCode,
+            provider: 'firebase',
+            emailMasked: maskEmail(fbRes.email),
+            createdAt: new Date().toISOString()
+          };
+          localStorage.setItem(STORAGE_KEY_SESSION, JSON.stringify(session));
+          return session;
+        } catch (err) {
+          recordAuthFailure('parent');
+          throw err;
+        }
+      }
+
+      if (!family) {
+        throw new Error('No parent account found on this device yet. Create an account or click "Create Test Family Accounts".');
+      }
+
+      const emailHash = await sha256SaltedHex(family.salt, cleanEmail);
+      const passwordHash = await sha256SaltedHex(family.salt, password);
+      if (!constantTimeEqual(emailHash, family.emailHash) || !constantTimeEqual(passwordHash, family.passwordHash)) {
+        recordAuthFailure('parent');
+        throw new Error('Invalid parent email or password.');
+      }
+
+      clearAuthFailure('parent');
+      const session = {
+        role: 'parent',
+        studentId: 'student_es',
+        familyCode: family.familyCode,
+        provider: 'local',
+        emailMasked: family.emailMasked,
+        createdAt: new Date().toISOString()
+      };
+      localStorage.setItem(STORAGE_KEY_SESSION, JSON.stringify(session));
+      return session;
+    },
+
+    async signInStudent({ familyCode, studentId, pin }) {
+      checkAuthThrottle('student');
+      const normId = normalizeStudentId(studentId);
+      const cleanCode = String(familyCode || '').trim().toUpperCase();
+      const cleanPin = String(pin || '').trim();
+      if (!cleanCode || !/^\d{4}$/.test(cleanPin)) {
+        throw new Error('Enter your Family Code and 4-digit PIN.');
+      }
+
+      const family = this.getFamilyAccount();
+      if (!family || family.familyCode !== cleanCode) {
+        recordAuthFailure('student');
+        throw new Error('Family Code not recognized on this device. Ask your parent to sign in or create test accounts first.');
+      }
+
+      const stu = family.students?.[normId];
+      if (!stu) {
+        recordAuthFailure('student');
+        throw new Error('Student profile not found.');
+      }
+
+      const pinHash = await sha256SaltedHex(family.salt, cleanPin);
+      if (!constantTimeEqual(pinHash, stu.pinHash)) {
+        recordAuthFailure('student');
+        throw new Error('Incorrect 4-digit PIN.');
+      }
+
+      clearAuthFailure('student');
+      const session = {
+        role: 'student',
+        studentId: normId,
+        familyCode: family.familyCode,
+        provider: family.provider || 'local',
+        createdAt: new Date().toISOString()
+      };
+      localStorage.setItem(STORAGE_KEY_SESSION, JSON.stringify(session));
+      return session;
+    },
+
+    async createTestFamilyAccounts() {
+      const salt = generateRandomHex(16);
+      const emailHash = await sha256SaltedHex(salt, 'parent@dadwork.test');
+      const passwordHash = await sha256SaltedHex(salt, 'DadWorkTest123!');
+      const esPinHash = await sha256SaltedHex(salt, '1111');
+      const msPinHash = await sha256SaltedHex(salt, '2222');
+      const familyCode = 'DAD-2026';
+
+      const family = {
+        familyCode,
+        salt,
+        emailHash,
+        emailMasked: maskEmail('parent@dadwork.test'),
+        passwordHash,
+        provider: 'local',
+        students: {
+          student_es: { pinHash: esPinHash, gradeBand: 'Elementary School' },
+          student_ms: { pinHash: msPinHash, gradeBand: 'Middle School' }
+        },
+        createdAt: new Date().toISOString()
+      };
+      this.saveFamilyAccount(family);
+      setProfileDisplayName('student_es', 'Elementary Test');
+      setProfileDisplayName('student_ms', 'Middle School Test');
+
+      const session = {
+        role: 'parent',
+        studentId: 'student_es',
+        familyCode,
+        provider: 'local',
+        emailMasked: family.emailMasked,
+        createdAt: new Date().toISOString()
+      };
+      localStorage.setItem(STORAGE_KEY_SESSION, JSON.stringify(session));
+      return { session, familyCode };
+    },
+
+    async updateStudentPin(studentId, newPin) {
+      const normId = normalizeStudentId(studentId);
+      const cleanPin = String(newPin || '').trim();
+      if (!/^\d{4}$/.test(cleanPin)) {
+        throw new Error('PIN must be exactly 4 digits.');
+      }
+      const family = this.getFamilyAccount();
+      if (!family) throw new Error('No family account found.');
+      family.students[normId] = family.students[normId] || { gradeBand: normId === 'student_ms' ? 'Middle School' : 'Elementary School' };
+      family.students[normId].pinHash = await sha256SaltedHex(family.salt, cleanPin);
+      this.saveFamilyAccount(family);
+      return true;
+    }
+  };
+
+  const DadWorkAuth = {
+    getProviderName() {
+      return FirebaseAuthAdapter.getConfig() ? 'firebase' : 'local';
+    },
+    getSession() {
+      try {
+        const raw = JSON.parse(localStorage.getItem(STORAGE_KEY_SESSION) || 'null');
+        if (raw && (raw.role === 'parent' || raw.role === 'student')) {
+          return {
+            role: raw.role,
+            studentId: normalizeStudentId(raw.studentId),
+            familyCode: String(raw.familyCode || ''),
+            provider: raw.provider === 'firebase' ? 'firebase' : 'local',
+            emailMasked: String(raw.emailMasked || ''),
+            createdAt: String(raw.createdAt || '')
+          };
+        }
+      } catch (e) {}
+      return null;
+    },
+    getAccountSummary() {
+      const family = LocalDemoAuthProvider.getFamilyAccount();
+      return {
+        provider: this.getProviderName(),
+        familyCode: family?.familyCode || '',
+        emailMasked: family?.emailMasked || '',
+        firebaseConfig: FirebaseAuthAdapter.getConfig()
+      };
+    },
+    signUpParent: (payload) => LocalDemoAuthProvider.signUpParent(payload),
+    signInParent: (payload) => LocalDemoAuthProvider.signInParent(payload),
+    signInStudent: (payload) => LocalDemoAuthProvider.signInStudent(payload),
+    createTestFamilyAccounts: () => LocalDemoAuthProvider.createTestFamilyAccounts(),
+    updateStudentPin: (studentId, pin) => LocalDemoAuthProvider.updateStudentPin(studentId, pin),
+    signOut() {
+      localStorage.removeItem(STORAGE_KEY_SESSION);
+    }
+  };
+
+  // ==========================================
   // 1. PROFILES & TAILORED DAD HUMOR DATA
   // ==========================================
   const STUDENTS = {
@@ -2296,10 +2712,12 @@ Return strict raw JSON with:
   // 5. QUIZ RUNNER CLASS (WITH VISUAL DIAGRAM SUPPORT)
   // ==========================================
   class QuizRunner {
-    constructor(unit, student, onComplete) {
+    constructor(unit, student, onComplete, options = {}) {
       this.unit = unit;
       this.student = student;
       this.onComplete = onComplete;
+      this.allowShareToDad = options.allowShareToDad !== false;
+      this.allowViewProgression = options.allowViewProgression !== false;
       this.questions = (unit.quizQuestions || []).slice(0, 10);
       this.currentIndex = 0;
       this.score = 0;
@@ -2640,15 +3058,19 @@ Return strict raw JSON with:
           </div>
 
           <div class="flex flex-col sm:flex-row items-center justify-center gap-3 pt-3">
-            <button type="button" data-action="view-progression" data-unit-id="${escapeHtml(this.unit.id)}" class="w-full sm:w-auto px-6 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm shadow-md transition-all active:scale-95 flex items-center justify-center gap-2">
-              <span>📈</span>
-              <span>View Unit Progression Graph</span>
-            </button>
+            ${this.allowViewProgression ? `
+              <button type="button" data-action="view-progression" data-unit-id="${escapeHtml(this.unit.id)}" class="w-full sm:w-auto px-6 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm shadow-md transition-all active:scale-95 flex items-center justify-center gap-2">
+                <span>📈</span>
+                <span>View Unit Progression Graph</span>
+              </button>
+            ` : ''}
 
-            <button type="button" data-action="share-result-dad" data-unit-id="${escapeHtml(this.unit.id)}" data-attempt-number="${Number(att.attemptNumber)}" class="w-full sm:w-auto px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm shadow-md transition-all active:scale-95 flex items-center justify-center gap-2">
-              <span>💬</span>
-              <span>Text/Send Result to Dad</span>
-            </button>
+            ${this.allowShareToDad ? `
+              <button type="button" data-action="share-result-dad" data-unit-id="${escapeHtml(this.unit.id)}" data-attempt-number="${Number(att.attemptNumber)}" class="w-full sm:w-auto px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm shadow-md transition-all active:scale-95 flex items-center justify-center gap-2">
+                <span>💬</span>
+                <span>Text/Send Result to Dad</span>
+              </button>
+            ` : ''}
 
             <button type="button" data-action="start-quiz" data-unit-id="${escapeHtml(this.unit.id)}" class="w-full sm:w-auto px-5 py-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-sm border border-slate-200 transition-all active:scale-95 flex items-center justify-center gap-2">
               <span>🔄 Retake Quiz</span>
@@ -2708,7 +3130,7 @@ Return strict raw JSON with:
   // ==========================================
   // 6. STUDY VIEW RENDERER (WITH DIAGRAM EXPLORER & PACKET VIEWER)
   // ==========================================
-  function renderStudyView(unit, student) {
+  function renderStudyView(unit, student, session = null) {
     const guide = unit.studyGuide || {
       summary: "Welcome to this study unit!",
       keyRules: ["Read through carefully", "Take notes", "Practice before the quiz"],
@@ -2723,8 +3145,8 @@ Return strict raw JSON with:
     return `
       <div class="study-session-container space-y-6 max-w-4xl mx-auto">
         <div class="flex items-center justify-between">
-          <button type="button" data-action="navigate" data-view="units" class="inline-flex items-center gap-2 text-sm font-bold text-slate-600 hover:text-slate-900 bg-white px-3.5 py-2 rounded-xl border border-slate-200 shadow-sm transition-all active:scale-95">
-            <span>←</span> Back to All Homework Units
+          <button type="button" data-action="navigate" data-view="${session ? 'units' : 'home'}" class="inline-flex items-center gap-2 text-sm font-bold text-slate-600 hover:text-slate-900 bg-white px-3.5 py-2 rounded-xl border border-slate-200 shadow-sm transition-all active:scale-95">
+            <span>←</span> ${session ? 'Back to All Homework Units' : 'Back to Home'}
           </button>
           <div class="flex items-center gap-2">
             ${packetPages.length > 0 ? `
@@ -2733,10 +3155,12 @@ Return strict raw JSON with:
                 <span>Original Packet (${packetPages.length} Pages)</span>
               </button>
             ` : ''}
-            <button type="button" data-action="copy-share-link" data-unit-id="${escapeHtml(unit.id)}" class="px-3 py-1.5 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm">
-              <span>📤</span>
-              <span>Send Link to ${escapeHtml(student.name)}</span>
-            </button>
+            ${session?.role === 'parent' ? `
+              <button type="button" data-action="copy-share-link" data-unit-id="${escapeHtml(unit.id)}" class="px-3 py-1.5 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm">
+                <span>📤</span>
+                <span>Send Link to ${escapeHtml(student.name)}</span>
+              </button>
+            ` : ''}
           </div>
         </div>
 
@@ -3085,9 +3509,21 @@ Return strict raw JSON with:
   class DadWorkApp {
     constructor() {
       this.migrateLegacyProfiles();
-      this.currentStudentId = normalizeStudentId(localStorage.getItem(STORAGE_KEY_STUDENT) || 'student_es');
+      this.session = DadWorkAuth.getSession();
+      this.parentAuthTab = 'signin';
+      this.isSamplePreview = false;
+
+      if (this.session) {
+        this.currentStudentId = this.session.role === 'student'
+          ? normalizeStudentId(this.session.studentId)
+          : normalizeStudentId(localStorage.getItem(STORAGE_KEY_STUDENT) || this.session.studentId || 'student_es');
+        this.currentView = 'dashboard';
+      } else {
+        this.currentStudentId = 'student_es';
+        this.currentView = 'home';
+      }
       localStorage.setItem(STORAGE_KEY_STUDENT, this.currentStudentId);
-      this.currentView = 'dashboard';
+
       this.activeUnitId = null;
       this.activeQuizRunner = null;
       this.selectedSubjectFilter = 'ALL';
@@ -3099,6 +3535,17 @@ Return strict raw JSON with:
 
       this.checkForSharedUrlUnit();
       this.init();
+    }
+
+    isViewAllowed(viewName) {
+      if (!this.session) {
+        if (this.isSamplePreview && viewName === 'quiz') return true;
+        return ['home', 'parent-auth', 'student-auth', 'sample-study'].includes(viewName);
+      }
+      if (this.session.role === 'student') {
+        return ['dashboard', 'units', 'study', 'quiz', 'progression', 'jokes'].includes(viewName);
+      }
+      return ['home', 'dashboard', 'units', 'study', 'quiz', 'progression', 'upload', 'jokes', 'settings'].includes(viewName);
     }
 
     migrateLegacyProfiles() {
@@ -3140,7 +3587,7 @@ Return strict raw JSON with:
       try {
         localStorage.setItem(STORAGE_KEY_UNITS, JSON.stringify(INITIAL_UNITS));
       } catch (e) {}
-      return [...INITIAL_UNITS];
+      return JSON.parse(JSON.stringify(INITIAL_UNITS));
     }
 
     saveUnits() {
@@ -3153,16 +3600,34 @@ Return strict raw JSON with:
     }
 
     getStudent() {
+      if (!this.session && this.isSamplePreview) {
+        const base = STUDENTS[this.currentStudentId] || STUDENTS.student_es;
+        return { ...base, name: DEFAULT_PROFILE_NAMES[base.id] || 'Sample Student' };
+      }
+      if (this.session?.role === 'student') {
+        return STUDENTS[normalizeStudentId(this.session.studentId)] || STUDENTS.student_es;
+      }
       return STUDENTS[this.currentStudentId] || STUDENTS.student_es;
     }
 
     getStudentUnits(studentId = null) {
-      const sId = normalizeStudentId(studentId || this.currentStudentId);
+      if (!this.session && this.isSamplePreview) {
+        return INITIAL_UNITS.filter(u => u.studentId === this.currentStudentId);
+      }
+      const sId = this.session?.role === 'student'
+        ? normalizeStudentId(this.session.studentId)
+        : normalizeStudentId(studentId || this.currentStudentId);
       return this.units.filter(u => u.studentId === sId);
     }
 
     getActiveUnit() {
-      return this.units.find(u => u.id === this.activeUnitId && u.studentId === this.currentStudentId) || null;
+      if (!this.session && this.isSamplePreview) {
+        return INITIAL_UNITS.find(u => u.id === this.activeUnitId) || INITIAL_UNITS[0] || null;
+      }
+      const scopedId = this.session?.role === 'student'
+        ? normalizeStudentId(this.session.studentId)
+        : this.currentStudentId;
+      return this.units.find(u => u.id === this.activeUnitId && u.studentId === scopedId) || null;
     }
 
     init() {
@@ -3196,6 +3661,7 @@ Return strict raw JSON with:
             }
             break;
           case 'set-upload-target-student':
+            if (!this.session || this.session.role !== 'parent') return;
             this.currentStudentId = normalizeStudentId(target.dataset.studentId);
             try { localStorage.setItem(STORAGE_KEY_STUDENT, this.currentStudentId); } catch (err) {}
             this.renderHeader();
@@ -3325,7 +3791,42 @@ Return strict raw JSON with:
           case 'reset-defaults':
             this.resetDefaults();
             break;
+          case 'open-sample-study':
+            this.openSampleStudy();
+            break;
+          case 'set-parent-auth-tab':
+            this.parentAuthTab = target.dataset.tab === 'signup' ? 'signup' : 'signin';
+            this.renderCurrentView();
+            break;
+          case 'create-test-accounts':
+            this.handleCreateTestAccounts();
+            break;
+          case 'sign-out':
+            this.signOut();
+            break;
+          case 'open-privacy-modal':
+            this.openPrivacyModal();
+            break;
+          case 'save-student-pins':
+            this.handleSaveStudentPins();
+            break;
+          case 'save-firebase-config':
+            this.handleSaveFirebaseConfig();
+            break;
+          case 'clear-firebase-config':
+            this.handleClearFirebaseConfig();
+            break;
         }
+      });
+
+      document.addEventListener('submit', (e) => {
+        const form = e.target;
+        const action = form?.dataset?.submitAction;
+        if (!action) return;
+        e.preventDefault();
+        if (action === 'parent-signin') this.handleParentSignIn();
+        if (action === 'parent-signup') this.handleParentSignUp();
+        if (action === 'student-signin') this.handleStudentSignIn();
       });
 
       document.addEventListener('change', (e) => {
@@ -3384,29 +3885,41 @@ Return strict raw JSON with:
         const paramStudent = urlParams.get('student');
         const hasExplicitStudent = !!paramStudent;
         const normParamStudent = hasExplicitStudent ? normalizeStudentId(paramStudent) : null;
-        if (normParamStudent && STUDENTS[normParamStudent]) {
-          this.currentStudentId = normParamStudent;
-        }
 
         if (paramUnitId) {
-          const normParamUnitId = paramUnitId
-            ;
-          const found = INITIAL_UNITS.find(u => u.id === normParamUnitId || u.id === paramUnitId);
+          const found = INITIAL_UNITS.find(u => u.id === paramUnitId);
           if (found && (!hasExplicitStudent || found.studentId === normParamStudent)) {
+            if (this.session && this.session.role === 'student' && found.studentId !== this.session.studentId) {
+              history.replaceState(null, '', window.location.pathname);
+              return;
+            }
             this.activeUnitId = found.id;
             this.currentStudentId = found.studentId;
-            this.currentView = 'study';
+            if (!this.session) {
+              this.isSamplePreview = true;
+              this.currentView = 'sample-study';
+            } else if (this.session.role === 'parent' || this.session.studentId === found.studentId) {
+              this.currentView = 'study';
+            }
             history.replaceState(null, '', window.location.pathname);
             return;
           }
         }
 
         if (hash && hash.includes('unit_data=')) {
+          if (!this.session) {
+            history.replaceState(null, '', window.location.pathname);
+            return;
+          }
           const base64Str = hash.split('unit_data=')[1];
           const jsonStr = decodeURIComponent(escape(atob(base64Str)));
           const rawShared = JSON.parse(jsonStr);
           const sharedUnit = sanitizeUnitObject(rawShared, this.currentStudentId, true);
           if (sharedUnit && sharedUnit.id) {
+            if (this.session.role === 'student' && sharedUnit.studentId !== this.session.studentId) {
+              history.replaceState(null, '', window.location.pathname);
+              return;
+            }
             sharedUnit.attempts = [];
             const exists = this.units.find(u => u.id === sharedUnit.id);
             if (!exists) {
@@ -3432,6 +3945,7 @@ Return strict raw JSON with:
     }
 
     switchStudent(studentId) {
+      if (!this.session || this.session.role !== 'parent') return;
       const norm = normalizeStudentId(studentId);
       if (!STUDENTS[norm]) return;
       if (this.activeQuizRunner) {
@@ -3450,10 +3964,39 @@ Return strict raw JSON with:
       this.renderCurrentView();
     }
 
+    signOut() {
+      if (this.activeQuizRunner) {
+        this.activeQuizRunner.stopTimer();
+        this.activeQuizRunner = null;
+      }
+      DadWorkAuth.signOut();
+      this.session = null;
+      this.isSamplePreview = false;
+      this.activeUnitId = null;
+      this.packetPages = [];
+      window._pendingNewUnit = null;
+      this.currentView = 'home';
+      this.renderHeader();
+      this.renderCurrentView();
+    }
+
+    openSampleStudy() {
+      this.isSamplePreview = true;
+      this.activeUnitId = INITIAL_UNITS[0].id;
+      this.currentStudentId = INITIAL_UNITS[0].studentId;
+      this.navigate('sample-study', INITIAL_UNITS[0].id);
+    }
+
     navigate(viewName, unitId = null) {
       if (this.activeQuizRunner && viewName !== 'quiz') {
         this.activeQuizRunner.stopTimer();
         this.activeQuizRunner = null;
+      }
+      if (!this.isViewAllowed(viewName)) {
+        viewName = this.session ? 'dashboard' : 'home';
+      }
+      if (viewName !== 'sample-study' && viewName !== 'quiz') {
+        this.isSamplePreview = false;
       }
       this.currentView = viewName;
       if (viewName === 'upload') {
@@ -3472,7 +4015,40 @@ Return strict raw JSON with:
       const headerContainer = document.getElementById('app-header');
       if (!headerContainer) return;
 
+      if (!this.session) {
+        headerContainer.innerHTML = `
+          <div class="max-w-6xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div class="flex items-center gap-3 cursor-pointer" data-action="navigate" data-view="home">
+              <div class="w-10 h-10 rounded-2xl bg-gradient-to-tr from-indigo-600 to-blue-500 text-white flex items-center justify-center font-black text-xl shadow-md">
+                👨‍👦
+              </div>
+              <div>
+                <div class="flex items-center gap-2">
+                  <span class="text-lg font-black tracking-tight text-slate-900">DadWork</span>
+                  <span class="text-[10px] uppercase font-black px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700">Family Study Platform</span>
+                </div>
+                <div class="text-[11px] text-slate-500 font-medium">Homework Guides, Diagrams &amp; Paced Quizzes</div>
+              </div>
+            </div>
+
+            <div class="flex items-center gap-2">
+              <button type="button" data-action="open-sample-study" class="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold transition-all">
+                👀 Try Sample
+              </button>
+              <button type="button" data-action="navigate" data-view="student-auth" class="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold shadow-sm transition-all active:scale-95">
+                🎒 Student Login
+              </button>
+              <button type="button" data-action="navigate" data-view="parent-auth" class="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-md transition-all active:scale-95">
+                👨‍👩‍👧‍👦 Parent Sign In
+              </button>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
       const student = this.getStudent();
+      const isParent = this.session.role === 'parent';
       const otherStudentId = student.id === 'student_ms' ? 'student_es' : 'student_ms';
       const otherStudent = STUDENTS[otherStudentId];
 
@@ -3485,28 +4061,41 @@ Return strict raw JSON with:
             <div>
               <div class="flex items-center gap-2">
                 <span class="text-lg font-black tracking-tight text-slate-900">DadWork</span>
-                <span class="text-[10px] uppercase font-black px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700">Homework Coach</span>
+                <span class="text-[10px] uppercase font-black px-2 py-0.5 rounded-full ${isParent ? 'bg-indigo-100 text-indigo-700' : 'bg-amber-100 text-amber-800'}">
+                  ${isParent ? 'Parent Portal' : 'Student Portal'}
+                </span>
               </div>
               <div class="text-[11px] text-slate-500 font-medium">Multi-Page Packets, Diagrams &amp; Dad Humor</div>
             </div>
           </div>
 
-          <div class="flex items-center gap-2">
-            <button type="button" data-action="switch-student" data-student-id="${escapeHtml(otherStudentId)}"
-                    class="flex items-center gap-2.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 shadow-sm transition-all text-xs font-bold text-slate-800"
-                    title="Switch to ${escapeHtml(otherStudent.name)}">
-              <span class="text-base">${student.theme.avatarEmoji}</span>
-              <div class="text-left">
-                <div class="text-[10px] text-slate-400 font-semibold uppercase leading-tight">Current:</div>
-                <div class="text-xs font-black text-indigo-600">${escapeHtml(student.name)} (${escapeHtml(student.gradeLevel)})</div>
-              </div>
-              <span class="text-slate-400 text-[10px]">⇄ Switch</span>
-            </button>
+          <div class="flex flex-wrap items-center justify-center gap-2">
+            ${isParent ? `
+              <button type="button" data-action="switch-student" data-student-id="${escapeHtml(otherStudentId)}"
+                      class="flex items-center gap-2.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 shadow-sm transition-all text-xs font-bold text-slate-800"
+                      title="Switch to ${escapeHtml(otherStudent.name)}">
+                <span class="text-base">${student.theme.avatarEmoji}</span>
+                <div class="text-left">
+                  <div class="text-[10px] text-slate-400 font-semibold uppercase leading-tight">Viewing:</div>
+                  <div class="text-xs font-black text-indigo-600">${escapeHtml(student.name)} (${escapeHtml(student.gradeLevel)})</div>
+                </div>
+                <span class="text-slate-400 text-[10px]">⇄ Switch</span>
+              </button>
 
-            <button type="button" data-action="navigate" data-view="upload"
-                    class="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-md transition-all active:scale-95 flex items-center gap-1.5">
-              <span>📷</span>
-              <span>Add Homework Packet</span>
+              <button type="button" data-action="navigate" data-view="upload"
+                      class="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-md transition-all active:scale-95 flex items-center gap-1.5">
+                <span>📷</span>
+                <span>Add Homework Packet</span>
+              </button>
+            ` : `
+              <div class="flex items-center gap-2 px-3 py-1.5 rounded-xl border border-amber-200 bg-amber-50 text-xs font-bold text-amber-900">
+                <span class="text-base">${student.theme.avatarEmoji}</span>
+                <span>${escapeHtml(student.name)} (${escapeHtml(student.gradeLevel)})</span>
+              </div>
+            `}
+
+            <button type="button" data-action="sign-out" class="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-rose-50 hover:text-rose-700 text-slate-600 text-xs font-bold transition-all">
+              Sign Out
             </button>
           </div>
         </div>
@@ -3525,12 +4114,15 @@ Return strict raw JSON with:
               </button>
             </div>
 
-            <div class="flex items-center gap-1">
-              <button type="button" data-action="navigate" data-view="settings" class="px-2.5 py-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-50 transition-all flex items-center gap-1 text-[11px]">
-                <span>⚙️</span>
-                <span>Settings</span>
-              </button>
-            </div>
+            ${isParent ? `
+              <div class="flex items-center gap-2">
+                ${this.session.familyCode ? `<span class="hidden sm:inline-block px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 font-mono text-[10px]">Family: ${escapeHtml(this.session.familyCode)}</span>` : ''}
+                <button type="button" data-action="navigate" data-view="settings" class="px-2.5 py-1.5 rounded-lg text-slate-500 hover:text-slate-800 hover:bg-slate-50 transition-all flex items-center gap-1 text-[11px]">
+                  <span>⚙️</span>
+                  <span>Settings</span>
+                </button>
+              </div>
+            ` : ''}
           </div>
         </div>
       `;
@@ -3540,15 +4132,29 @@ Return strict raw JSON with:
       const main = document.getElementById('app-main');
       if (!main) return;
 
+      if (!this.isViewAllowed(this.currentView)) {
+        this.currentView = this.session ? 'dashboard' : 'home';
+      }
+
       switch (this.currentView) {
+        case 'home':
+          main.innerHTML = this.renderHomeView();
+          break;
+        case 'parent-auth':
+          main.innerHTML = this.renderParentAuthView();
+          break;
+        case 'student-auth':
+          main.innerHTML = this.renderStudentAuthView();
+          break;
+        case 'sample-study':
+        case 'study':
+          this.renderStudy();
+          break;
         case 'dashboard':
           main.innerHTML = this.renderDashboard();
           break;
         case 'units':
           main.innerHTML = this.renderUnitsList();
-          break;
-        case 'study':
-          this.renderStudy();
           break;
         case 'quiz':
           this.renderQuizContainer();
@@ -3566,8 +4172,376 @@ Return strict raw JSON with:
           main.innerHTML = this.renderSettingsView();
           break;
         default:
-          main.innerHTML = this.renderDashboard();
+          main.innerHTML = this.session ? this.renderDashboard() : this.renderHomeView();
       }
+    }
+
+    renderHomeView() {
+      const summary = DadWorkAuth.getAccountSummary();
+      const hasDemoFamily = !!summary.familyCode;
+
+      return `
+        <div class="max-w-5xl mx-auto space-y-12 pb-8 animate-fade-in">
+          <!-- Hero Section -->
+          <section class="rounded-3xl bg-gradient-to-br from-indigo-700 via-blue-700 to-slate-900 text-white p-8 sm:p-12 shadow-2xl relative overflow-hidden">
+            <div class="relative z-10 max-w-3xl space-y-5">
+              <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/15 backdrop-blur-md text-xs font-extrabold uppercase tracking-wider">
+                <span>🛡️</span>
+                <span>COPPA-Aligned • Zero Ads • Parent-Led</span>
+              </div>
+
+              <h1 class="text-3xl sm:text-5xl font-black tracking-tight leading-tight">
+                Turn Any Homework Packet into a Paced, Fun Study Mission.
+              </h1>
+
+              <p class="text-sm sm:text-base text-indigo-100 leading-relaxed max-w-2xl">
+                Snap photos of worksheets, upload PDFs or Word docs, and let DadWork build step-by-step Kitchen Table Lessons, flashcards, interactive biology diagrams, and thoughtful quizzes—with separate portals for Parents and Students.
+              </p>
+
+              <div class="flex flex-wrap items-center gap-3 pt-2">
+                <button type="button" data-action="navigate" data-view="parent-auth" class="px-6 py-3.5 rounded-2xl bg-white text-indigo-900 hover:bg-indigo-50 font-black text-sm shadow-lg transition-all active:scale-95 flex items-center gap-2">
+                  <span>👨‍👩‍👧‍👦</span>
+                  <span>Parent Sign Up / Sign In</span>
+                </button>
+
+                <button type="button" data-action="navigate" data-view="student-auth" class="px-6 py-3.5 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-sm shadow-lg transition-all active:scale-95 flex items-center gap-2">
+                  <span>🎒</span>
+                  <span>Student Login</span>
+                </button>
+
+                <button type="button" data-action="open-sample-study" class="px-5 py-3.5 rounded-2xl bg-white/10 hover:bg-white/20 border border-white/25 text-white font-bold text-sm transition-all active:scale-95 flex items-center gap-2">
+                  <span>👀</span>
+                  <span>Try Sample Lesson</span>
+                </button>
+              </div>
+
+              ${this.session?.role === 'parent' && hasDemoFamily ? `
+                <div class="text-xs text-indigo-200 pt-1">
+                  ✓ Family account active on this device (Code: <span class="font-mono font-bold text-white">${escapeHtml(summary.familyCode)}</span>) — ready for Parent or Student sign-in.
+                </div>
+              ` : ''}
+            </div>
+          </section>
+
+          <!-- How It Works (3 Steps) -->
+          <section class="space-y-5">
+            <div class="text-center space-y-1">
+              <h2 class="text-2xl font-black text-slate-900">How DadWork Works</h2>
+              <p class="text-xs sm:text-sm text-slate-500">Designed for busy parents and elementary / middle school learners.</p>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-5">
+              <div class="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm space-y-3">
+                <div class="w-11 h-11 rounded-2xl bg-indigo-100 text-indigo-700 flex items-center justify-center text-2xl">📸</div>
+                <h3 class="font-black text-slate-900 text-base">1. Snap or Upload Homework</h3>
+                <p class="text-xs text-slate-600 leading-relaxed">
+                  Parents upload multi-page worksheet photos, PDFs, or Word (.docx) packets. Images are automatically compressed and stripped of EXIF/GPS metadata on-device.
+                </p>
+              </div>
+
+              <div class="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm space-y-3">
+                <div class="w-11 h-11 rounded-2xl bg-amber-100 text-amber-800 flex items-center justify-center text-2xl">🧠</div>
+                <h3 class="font-black text-slate-900 text-base">2. Study Guides &amp; Diagrams</h3>
+                <p class="text-xs text-slate-600 leading-relaxed">
+                  Each packet becomes an age-tailored Kitchen Table Lesson with flashcards, audio spelling practice, math scratchpad, and interactive SVG diagrams.
+                </p>
+              </div>
+
+              <div class="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm space-y-3">
+                <div class="w-11 h-11 rounded-2xl bg-emerald-100 text-emerald-800 flex items-center justify-center text-2xl">📈</div>
+                <h3 class="font-black text-slate-900 text-base">3. Paced Quizzes &amp; Growth</h3>
+                <p class="text-xs text-slate-600 leading-relaxed">
+                  Students take quizzes in their own locked-down portal. DadWork rewards thoughtful pacing over rushing and tracks score growth across attempts.
+                </p>
+              </div>
+            </div>
+          </section>
+
+          <!-- Privacy & Safety Section -->
+          <section class="bg-white rounded-3xl p-7 sm:p-8 border border-slate-200 shadow-sm grid grid-cols-1 md:grid-cols-2 gap-6 items-center">
+            <div class="space-y-3">
+              <div class="inline-flex items-center gap-1.5 text-xs font-black uppercase tracking-wider text-emerald-700 bg-emerald-50 px-3 py-1 rounded-full border border-emerald-200">
+                <span>🔒</span>
+                <span>Privacy &amp; Kid-Safety First</span>
+              </div>
+              <h2 class="text-2xl font-black text-slate-900">Built for Families, Not Data Brokers</h2>
+              <p class="text-xs sm:text-sm text-slate-600 leading-relaxed">
+                Children never create accounts on their own and never enter emails, phone numbers, or real full names. Parents control the family account, generate 4-digit student PINs, and manage every study unit.
+              </p>
+              <button type="button" data-action="open-privacy-modal" class="text-xs font-extrabold text-indigo-600 hover:underline">
+                Read Privacy &amp; COPPA Safety Summary →
+              </button>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div class="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-1">
+                <div class="font-black text-slate-900">✓ Parent-Led Accounts</div>
+                <div class="text-slate-500">18+ guardian setup with separate Student PIN login.</div>
+              </div>
+              <div class="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-1">
+                <div class="font-black text-slate-900">✓ EXIF/GPS Stripping</div>
+                <div class="text-slate-500">Canvas re-encoding removes photo metadata before upload.</div>
+              </div>
+              <div class="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-1">
+                <div class="font-black text-slate-900">✓ Role-Isolated Portal</div>
+                <div class="text-slate-500">Students cannot access uploads, settings, or sibling data.</div>
+              </div>
+              <div class="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-1">
+                <div class="font-black text-slate-900">✓ Firebase-Ready Auth</div>
+                <div class="text-slate-500">Connects to Firebase Auth &amp; Firestore for cloud sync.</div>
+              </div>
+            </div>
+          </section>
+        </div>
+      `;
+    }
+
+    renderParentAuthView() {
+      const summary = DadWorkAuth.getAccountSummary();
+      const isSignUp = this.parentAuthTab === 'signup';
+
+      return `
+        <div class="max-w-md mx-auto space-y-5 animate-fade-in">
+          <button type="button" data-action="navigate" data-view="home" class="text-xs font-bold text-slate-500 hover:text-slate-900 flex items-center gap-1">
+            <span>← Back to Home</span>
+          </button>
+
+          <div class="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200 shadow-xl space-y-5">
+            <div class="text-center space-y-1">
+              <div class="text-3xl">👨‍👩‍👧‍👦</div>
+              <h1 class="text-xl font-black text-slate-900">Parent / Guardian Portal</h1>
+              <p class="text-xs text-slate-500">
+                Auth Mode: <span class="font-bold text-indigo-600">${summary.provider === 'firebase' ? 'Firebase Auth Connected' : 'Local Demo Auth (Firebase-Ready)'}</span>
+              </p>
+            </div>
+
+            <div class="grid grid-cols-2 gap-2 p-1 bg-slate-100 rounded-xl">
+              <button type="button" data-action="set-parent-auth-tab" data-tab="signin" class="py-2 rounded-lg text-xs font-black transition-all ${!isSignUp ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500'}">
+                Sign In
+              </button>
+              <button type="button" data-action="set-parent-auth-tab" data-tab="signup" class="py-2 rounded-lg text-xs font-black transition-all ${isSignUp ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500'}">
+                Create Account
+              </button>
+            </div>
+
+            <div id="parent-auth-error" class="hidden p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-800"></div>
+
+            ${!isSignUp ? `
+              <form data-submit-action="parent-signin" class="space-y-4">
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Parent Email</label>
+                  <input type="email" id="parent-signin-email" required placeholder="parent@example.com"
+                         class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                </div>
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Password</label>
+                  <input type="password" id="parent-signin-password" required placeholder="••••••••"
+                         class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                </div>
+                <button type="submit" class="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-sm shadow-md transition-all active:scale-95">
+                  Sign In to Parent Dashboard →
+                </button>
+              </form>
+            ` : `
+              <form data-submit-action="parent-signup" class="space-y-3.5">
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Parent Email</label>
+                  <input type="email" id="parent-signup-email" required placeholder="parent@example.com"
+                         class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                </div>
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Password (8+ characters)</label>
+                  <input type="password" id="parent-signup-password" required minlength="8" placeholder="Create a strong password"
+                         class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                </div>
+
+                <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 space-y-2.5">
+                  <div class="text-[11px] font-black uppercase tracking-wider text-slate-500">Child Profiles (Nicknames &amp; 4-Digit PINs Only)</div>
+                  <div class="grid grid-cols-3 gap-2">
+                    <input type="text" id="signup-es-name" maxlength="24" placeholder="Elementary Nickname" class="col-span-2 px-3 py-2 rounded-lg border border-slate-200 text-xs font-bold" />
+                    <input type="password" id="signup-es-pin" maxlength="4" pattern="[0-9]{4}" value="1111" placeholder="PIN" class="px-3 py-2 rounded-lg border border-slate-200 text-xs font-mono text-center" />
+                  </div>
+                  <div class="grid grid-cols-3 gap-2">
+                    <input type="text" id="signup-ms-name" maxlength="24" placeholder="Middle School Nickname" class="col-span-2 px-3 py-2 rounded-lg border border-slate-200 text-xs font-bold" />
+                    <input type="password" id="signup-ms-pin" maxlength="4" pattern="[0-9]{4}" value="2222" placeholder="PIN" class="px-3 py-2 rounded-lg border border-slate-200 text-xs font-mono text-center" />
+                  </div>
+                </div>
+
+                <label class="flex items-start gap-2 text-xs text-slate-600 cursor-pointer">
+                  <input type="checkbox" id="parent-signup-adult" required class="mt-0.5" />
+                  <span>I confirm I am a parent or legal guardian (18+) creating this family account.</span>
+                </label>
+
+                <button type="submit" class="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-sm shadow-md transition-all active:scale-95">
+                  Create Family Account →
+                </button>
+              </form>
+            `}
+
+            <div class="pt-4 border-t border-slate-100 space-y-2 text-center">
+              <div class="text-[11px] text-slate-400 font-bold uppercase tracking-wider">Quick Testing</div>
+              <button type="button" data-action="create-test-accounts" class="w-full py-2.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-200 font-bold text-xs transition-all">
+                ⚡ Create Test Parent + Student Accounts (Code: DAD-2026)
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    renderStudentAuthView() {
+      const summary = DadWorkAuth.getAccountSummary();
+      const esName = DEFAULT_PROFILE_NAMES.student_es;
+      const msName = DEFAULT_PROFILE_NAMES.student_ms;
+
+      return `
+        <div class="max-w-md mx-auto space-y-5 animate-fade-in">
+          <button type="button" data-action="navigate" data-view="home" class="text-xs font-bold text-slate-500 hover:text-slate-900 flex items-center gap-1">
+            <span>← Back to Home</span>
+          </button>
+
+          <div class="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200 shadow-xl space-y-5">
+            <div class="text-center space-y-1">
+              <div class="text-4xl">🎒</div>
+              <h1 class="text-xl font-black text-slate-900">Student Study Login</h1>
+              <p class="text-xs text-slate-500">Enter your Family Code and 4-digit PIN from your parent.</p>
+            </div>
+
+            <div id="student-auth-error" class="hidden p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-800"></div>
+
+            <form data-submit-action="student-signin" class="space-y-4">
+              <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1">Family Code</label>
+                <input type="text" id="student-login-code" required value="" placeholder="e.g. DAD-2026"
+                       class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-mono uppercase tracking-wider focus:outline-none focus:ring-2 focus:ring-amber-500" />
+              </div>
+
+              <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1">Select Your Profile</label>
+                <div class="grid grid-cols-2 gap-2.5">
+                  <label class="cursor-pointer p-3 rounded-xl border border-slate-200 bg-slate-50 has-[:checked]:border-amber-500 has-[:checked]:bg-amber-50 text-center space-y-1">
+                    <input type="radio" name="student-login-profile" value="student_es" checked class="hidden" />
+                    <div class="text-2xl">🦸‍♂️</div>
+                    <div class="text-xs font-black text-slate-900">${escapeHtml(esName)}</div>
+                    <div class="text-[10px] text-slate-500">Elementary</div>
+                  </label>
+                  <label class="cursor-pointer p-3 rounded-xl border border-slate-200 bg-slate-50 has-[:checked]:border-blue-600 has-[:checked]:bg-blue-50 text-center space-y-1">
+                    <input type="radio" name="student-login-profile" value="student_ms" class="hidden" />
+                    <div class="text-2xl">⚡</div>
+                    <div class="text-xs font-black text-slate-900">${escapeHtml(msName)}</div>
+                    <div class="text-[10px] text-slate-500">Middle School</div>
+                  </label>
+                </div>
+              </div>
+
+              <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1">4-Digit PIN</label>
+                <input type="password" id="student-login-pin" required maxlength="4" pattern="[0-9]{4}" inputmode="numeric" placeholder="••••"
+                       class="w-full px-3.5 py-3 rounded-xl border border-slate-200 text-lg font-mono text-center tracking-[0.5em] focus:outline-none focus:ring-2 focus:ring-amber-500" />
+              </div>
+
+              <button type="submit" class="w-full py-3.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-black text-sm shadow-md transition-all active:scale-95">
+                Start Studying! 🚀
+              </button>
+            </form>
+
+            ${!summary.familyCode ? `
+              <div class="p-3 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 text-center">
+                No family account on this device yet. Have a parent sign up (or create test accounts) first!
+              </div>
+            ` : ''}
+          </div>
+        </div>
+      `;
+    }
+
+    async handleParentSignIn() {
+      const errBox = document.getElementById('parent-auth-error');
+      try {
+        const email = document.getElementById('parent-signin-email')?.value || '';
+        const password = document.getElementById('parent-signin-password')?.value || '';
+        this.session = await DadWorkAuth.signInParent({ email, password });
+        this.currentStudentId = normalizeStudentId(localStorage.getItem(STORAGE_KEY_STUDENT) || 'student_es');
+        this.navigate('dashboard');
+      } catch (err) {
+        if (errBox) {
+          errBox.textContent = sanitizeErrorMessage(err?.message);
+          errBox.classList.remove('hidden');
+        }
+      }
+    }
+
+    async handleParentSignUp() {
+      const errBox = document.getElementById('parent-auth-error');
+      try {
+        const email = document.getElementById('parent-signup-email')?.value || '';
+        const password = document.getElementById('parent-signup-password')?.value || '';
+        const confirmAdult = !!document.getElementById('parent-signup-adult')?.checked;
+        const esName = document.getElementById('signup-es-name')?.value || '';
+        const msName = document.getElementById('signup-ms-name')?.value || '';
+        const esPin = document.getElementById('signup-es-pin')?.value || '1111';
+        const msPin = document.getElementById('signup-ms-pin')?.value || '2222';
+        this.session = await DadWorkAuth.signUpParent({ email, password, confirmAdult, esName, msName, esPin, msPin });
+        this.currentStudentId = 'student_es';
+        localStorage.setItem(STORAGE_KEY_STUDENT, this.currentStudentId);
+        this.navigate('dashboard');
+      } catch (err) {
+        if (errBox) {
+          errBox.textContent = sanitizeErrorMessage(err?.message);
+          errBox.classList.remove('hidden');
+        }
+      }
+    }
+
+    async handleStudentSignIn() {
+      const errBox = document.getElementById('student-auth-error');
+      try {
+        const familyCode = document.getElementById('student-login-code')?.value || '';
+        const studentId = document.querySelector('input[name="student-login-profile"]:checked')?.value || 'student_es';
+        const pin = document.getElementById('student-login-pin')?.value || '';
+        this.session = await DadWorkAuth.signInStudent({ familyCode, studentId, pin });
+        this.currentStudentId = this.session.studentId;
+        localStorage.setItem(STORAGE_KEY_STUDENT, this.currentStudentId);
+        this.navigate('dashboard');
+      } catch (err) {
+        if (errBox) {
+          errBox.textContent = sanitizeErrorMessage(err?.message);
+          errBox.classList.remove('hidden');
+        }
+      }
+    }
+
+    async handleCreateTestAccounts() {
+      try {
+        const res = await DadWorkAuth.createTestFamilyAccounts();
+        this.session = res.session;
+        this.currentStudentId = 'student_es';
+        localStorage.setItem(STORAGE_KEY_STUDENT, this.currentStudentId);
+        alert(`Test Family Created!\n\nParent: parent@dadwork.test / DadWorkTest123!\nFamily Code: ${res.familyCode}\nElementary PIN: 1111 | Middle School PIN: 2222`);
+        this.navigate('dashboard');
+      } catch (err) {
+        alert(sanitizeErrorMessage(err?.message));
+      }
+    }
+
+    openPrivacyModal() {
+      this.openModal(`
+        <div class="space-y-4 text-left">
+          <div class="flex items-center gap-3">
+            <span class="text-3xl">🛡️</span>
+            <div>
+              <h2 class="text-lg font-black text-slate-900">Privacy, COPPA &amp; Kid-Safety Summary</h2>
+              <p class="text-xs text-slate-500">How DadWork protects student and family data.</p>
+            </div>
+          </div>
+          <ul class="space-y-2 text-xs text-slate-700 list-disc pl-5 leading-relaxed">
+            <li><strong>Parent-Led Accounts:</strong> Only parents/guardians (18+) create accounts. Children log in using a parent-issued Family Code and 4-digit PIN—no child email, phone, or real full name is required.</li>
+            <li><strong>Photo EXIF Stripping:</strong> Uploaded homework photos are re-encoded on-device via HTML5 Canvas to strip GPS coordinates, timestamps, and camera identifiers.</li>
+            <li><strong>Strict Role Isolation:</strong> Student sessions are locked to their own grade profile and cannot access homework uploads, Settings, API keys, or sibling profiles.</li>
+            <li><strong>Zero Ads or Tracking:</strong> No third-party ad networks, no behavioral profiling, and no selling of student data.</li>
+          </ul>
+        </div>
+      `);
     }
 
     renderDashboard() {
@@ -3652,10 +4626,12 @@ Return strict raw JSON with:
                 </h2>
                 <p class="text-xs text-slate-500">Includes visual biology diagrams, math equations, and spelling units.</p>
               </div>
-              <button type="button" data-action="navigate" data-view="upload" class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs transition-all active:scale-95 flex items-center gap-1.5 self-start sm:self-auto">
-                <span>+</span>
-                <span>Snap / Upload Multi-Page Packet</span>
-              </button>
+              ${this.session?.role === 'parent' ? `
+                <button type="button" data-action="navigate" data-view="upload" class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs transition-all active:scale-95 flex items-center gap-1.5 self-start sm:self-auto">
+                  <span>+</span>
+                  <span>Snap / Upload Multi-Page Packet</span>
+                </button>
+              ` : ''}
             </div>
 
             <div class="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
@@ -3704,9 +4680,11 @@ Return strict raw JSON with:
                       </div>
 
                       <div class="flex items-center gap-2">
-                        <button type="button" data-action="copy-share-link" data-unit-id="${safeUnitId}" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="Copy link to send to ${escapeHtml(student.name)}">
-                          📤 Send Link
-                        </button>
+                        ${this.session?.role === 'parent' ? `
+                          <button type="button" data-action="copy-share-link" data-unit-id="${safeUnitId}" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="Copy link to send to ${escapeHtml(student.name)}">
+                            📤 Send Link
+                          </button>
+                        ` : ''}
                         ${atts.length > 0 ? `
                           <button type="button" data-action="view-progression" data-unit-id="${safeUnitId}" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="View progression curve">
                             📈 Graph
@@ -3742,10 +4720,12 @@ Return strict raw JSON with:
               <h1 class="text-2xl font-black text-slate-900">${escapeHtml(student.name)}'s Homework Units</h1>
               <p class="text-xs text-slate-500">Captured study guides, memorization decks, and quizzes.</p>
             </div>
-            <button type="button" data-action="navigate" data-view="upload" class="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-md transition-all active:scale-95 flex items-center gap-2 self-start sm:self-auto">
-              <span>📷</span>
-              <span>Snap / Upload Multi-Page Packet</span>
-            </button>
+            ${this.session?.role === 'parent' ? `
+              <button type="button" data-action="navigate" data-view="upload" class="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-md transition-all active:scale-95 flex items-center gap-2 self-start sm:self-auto">
+                <span>📷</span>
+                <span>Snap / Upload Multi-Page Packet</span>
+              </button>
+            ` : ''}
           </div>
 
           <div class="flex items-center gap-2 overflow-x-auto pb-1">
@@ -3789,9 +4769,11 @@ Return strict raw JSON with:
                     </div>
 
                     <div class="flex items-center gap-1.5">
-                      <button type="button" data-action="copy-share-link" data-unit-id="${safeUnitId}" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="Copy shareable link">
-                        📤
-                      </button>
+                      ${this.session?.role === 'parent' ? `
+                        <button type="button" data-action="copy-share-link" data-unit-id="${safeUnitId}" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="Copy shareable link">
+                          📤
+                        </button>
+                      ` : ''}
                       ${atts.length > 0 ? `
                         <button type="button" data-action="view-progression" data-unit-id="${safeUnitId}" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="View progression curve">
                           📈
@@ -3857,7 +4839,7 @@ Return strict raw JSON with:
         return;
       }
       const student = this.getStudent();
-      main.innerHTML = renderStudyView(unit, student);
+      main.innerHTML = renderStudyView(unit, student, this.session);
       this.initScratchpad();
     }
 
@@ -3989,6 +4971,7 @@ Return strict raw JSON with:
       main.innerHTML = `<div id="quiz-container" class="py-4"></div>`;
 
       this.activeQuizRunner = new QuizRunner(unit, student, (attemptRecord) => {
+        if (!this.session && this.isSamplePreview) return;
         if (!unit.attempts) unit.attempts = [];
         unit.attempts.push(attemptRecord);
         this.saveUnits();
@@ -3999,7 +4982,7 @@ Return strict raw JSON with:
             lockedJokes[0].unlocked = true;
           }
         }
-      });
+      }, { allowShareToDad: !!this.session, allowViewProgression: !!this.session });
 
       this.activeQuizRunner.start();
     }
@@ -4045,10 +5028,12 @@ Return strict raw JSON with:
               <span>←</span> Back to All Homework Units
             </button>
             <div class="flex items-center gap-2">
-              <button type="button" data-action="copy-share-link" data-unit-id="${escapeHtml(unit.id)}" class="px-3.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm">
-                <span>📤</span>
-                <span>Send to ${escapeHtml(student.name)}</span>
-              </button>
+              ${this.session?.role === 'parent' ? `
+                <button type="button" data-action="copy-share-link" data-unit-id="${escapeHtml(unit.id)}" class="px-3.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm">
+                  <span>📤</span>
+                  <span>Send to ${escapeHtml(student.name)}</span>
+                </button>
+              ` : ''}
               <button type="button" data-action="open-study" data-unit-id="${escapeHtml(unit.id)}" class="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition-all shadow-sm">
                 Open Study Guide →
               </button>
@@ -4064,6 +5049,7 @@ Return strict raw JSON with:
     // MULTI-PAGE PACKET INTAKE SYSTEM
     // ==========================================
     renderUploadView() {
+      if (!this.session || this.session.role !== 'parent') return '';
       const student = this.getStudent();
       const pageCount = this.packetPages.length;
       const hasApiKey = !!getGeminiApiKey();
@@ -4288,6 +5274,7 @@ Return strict raw JSON with:
     }
 
     handlePacketFileInput(e, wipePrevious = true) {
+      if (!this.session || this.session.role !== 'parent') return;
       if (e.target && e.target.files && e.target.files.length > 0) {
         this.addFilesToPacket(Array.from(e.target.files), wipePrevious);
         e.target.value = '';
@@ -4296,6 +5283,7 @@ Return strict raw JSON with:
 
     handlePacketDrop(e) {
       e.preventDefault();
+      if (!this.session || this.session.role !== 'parent') return;
       if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
         this.addFilesToPacket(Array.from(e.dataTransfer.files), true);
       }
@@ -4439,6 +5427,7 @@ Return strict raw JSON with:
     }
 
     async startPacketAnalysis() {
+      if (!this.session || this.session.role !== 'parent') return;
       if (this.packetPages.length === 0) return;
 
       const apiKey = getGeminiApiKey();
@@ -4598,6 +5587,7 @@ Return strict raw JSON with:
     }
 
     confirmAndSavePendingUnit() {
+      if (!this.session || this.session.role !== 'parent') return;
       if (!window._pendingNewUnit) return;
       const unit = sanitizeUnitObject(window._pendingNewUnit, this.currentStudentId, false);
       window._pendingNewUnit = null;
@@ -4616,6 +5606,7 @@ Return strict raw JSON with:
     }
 
     copyUnitShareLink(unitId) {
+      if (!this.session || this.session.role !== 'parent') return;
       const unit = this.units.find(u => u.id === unitId && u.studentId === this.currentStudentId);
       if (!unit) return;
 
@@ -4648,7 +5639,11 @@ Return strict raw JSON with:
     }
 
     shareResultToDad(unitId, attemptNumber) {
-      const unit = this.units.find(u => u.id === unitId && u.studentId === this.currentStudentId);
+      if (!this.session) return;
+      const scopedId = this.session.role === 'student'
+        ? normalizeStudentId(this.session.studentId)
+        : this.currentStudentId;
+      const unit = this.units.find(u => u.id === unitId && u.studentId === scopedId);
       if (!unit) return;
       const att = unit.attempts?.[attemptNumber - 1] || unit.attempts?.[unit.attempts.length - 1];
       if (!att) return;
@@ -4737,16 +5732,82 @@ Return strict raw JSON with:
     }
 
     renderSettingsView() {
+      if (!this.session || this.session.role !== 'parent') return '';
       const hasKey = !!getGeminiApiKey();
       const esName = getProfileDisplayName('student_es');
       const msName = getProfileDisplayName('student_ms');
       const activeStudent = this.getStudent();
+      const summary = DadWorkAuth.getAccountSummary();
+      const fbCfg = summary.firebaseConfig;
 
       return `
         <div class="max-w-xl mx-auto space-y-6">
           <div class="space-y-1">
-            <h1 class="text-2xl font-black text-slate-900">DadWork Settings &amp; AI Setup</h1>
-            <p class="text-xs text-slate-500">Configure your Google Gemini API key, local profile nicknames, or stored homework units.</p>
+            <h1 class="text-2xl font-black text-slate-900">DadWork Parent Settings</h1>
+            <p class="text-xs text-slate-500">Manage family pairing, student PINs, Firebase Auth, Gemini Vision AI, and backups.</p>
+          </div>
+
+          <div class="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm space-y-4">
+            <div class="flex items-center justify-between gap-3">
+              <div class="flex items-center gap-3">
+                <span class="text-2xl">🔐</span>
+                <div>
+                  <h3 class="font-bold text-slate-900 text-sm">Family Pairing &amp; Student PINs</h3>
+                  <p class="text-xs text-slate-500">Students use this Family Code + their 4-digit PIN on the Student Login page.</p>
+                </div>
+              </div>
+              ${summary.familyCode ? `<span class="px-3 py-1.5 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-800 font-mono font-black text-xs">${escapeHtml(summary.familyCode)}</span>` : ''}
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1">Elementary PIN (4 digits)</label>
+                <input type="password" id="setting-pin-es" maxlength="4" pattern="[0-9]{4}" inputmode="numeric" placeholder="New 4-digit PIN"
+                       class="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              </div>
+              <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1">Middle School PIN (4 digits)</label>
+                <input type="password" id="setting-pin-ms" maxlength="4" pattern="[0-9]{4}" inputmode="numeric" placeholder="New 4-digit PIN"
+                       class="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              </div>
+            </div>
+
+            <button type="button" data-action="save-student-pins" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs shadow-sm transition-all">
+              Update Student PINs
+            </button>
+          </div>
+
+          <div class="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm space-y-4">
+            <div class="flex items-center justify-between gap-3">
+              <div class="flex items-center gap-3">
+                <span class="text-2xl">🔥</span>
+                <div>
+                  <h3 class="font-bold text-slate-900 text-sm">Firebase Auth &amp; Firestore Config</h3>
+                  <p class="text-xs text-slate-500">Connect your public Firebase Web App config (never paste service account private keys).</p>
+                </div>
+              </div>
+              <span class="px-2.5 py-1 rounded-lg text-[10px] font-black uppercase ${fbCfg ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'}">
+                ${fbCfg ? 'Connected' : 'Local Demo'}
+              </span>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <input type="password" id="fb-api-key" value="" placeholder="${fbCfg ? 'Web API Key saved (paste to replace)' : 'Firebase Web API Key (AIza...)'}" class="px-3 py-2 rounded-xl border border-slate-200 text-xs font-mono" />
+              <input type="text" id="fb-project-id" value="${escapeHtml(fbCfg?.projectId || '')}" placeholder="Project ID (e.g. dadwork-app)" class="px-3 py-2 rounded-xl border border-slate-200 text-xs font-mono" />
+              <input type="text" id="fb-auth-domain" value="${escapeHtml(fbCfg?.authDomain || '')}" placeholder="Auth Domain (optional)" class="px-3 py-2 rounded-xl border border-slate-200 text-xs font-mono" />
+              <input type="text" id="fb-app-id" value="${escapeHtml(fbCfg?.appId || '')}" placeholder="App ID (optional)" class="px-3 py-2 rounded-xl border border-slate-200 text-xs font-mono" />
+            </div>
+
+            <div class="flex items-center gap-2">
+              <button type="button" data-action="save-firebase-config" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-sm transition-all">
+                Save Firebase Config
+              </button>
+              ${fbCfg ? `
+                <button type="button" data-action="clear-firebase-config" class="px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs transition-all">
+                  Disconnect Firebase
+                </button>
+              ` : ''}
+            </div>
           </div>
 
           <div class="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm space-y-4">
@@ -4862,6 +5923,7 @@ Return strict raw JSON with:
     }
 
     async testApiKey() {
+      if (!this.session || this.session.role !== 'parent') return;
       const key = getGeminiApiKey();
       if (!key) {
         this.openApiKeyModal();
@@ -4872,6 +5934,7 @@ Return strict raw JSON with:
     }
 
     openApiKeyModal(customNotice = '') {
+      if (!this.session || this.session.role !== 'parent') return;
       const hasKey = !!getGeminiApiKey();
       this.openModal(`
         <div class="space-y-4 text-left">
@@ -4919,6 +5982,7 @@ Return strict raw JSON with:
     }
 
     async saveModalApiKey() {
+      if (!this.session || this.session.role !== 'parent') return;
       const input = document.getElementById('modal-gemini-key-input');
       const statusMsg = document.getElementById('modal-key-status-msg');
       if (!input) return;
@@ -5040,6 +6104,7 @@ Return strict raw JSON with:
     }
 
     async saveQuickApiKeyAndRun() {
+      if (!this.session || this.session.role !== 'parent') return;
       const input = document.getElementById('prompt-quick-api-key');
       if (!input || !input.value.trim()) {
         alert("Please paste your Gemini API key.");
@@ -5058,6 +6123,7 @@ Return strict raw JSON with:
     }
 
     generateFromQuickTopic() {
+      if (!this.session || this.session.role !== 'parent') return;
       const studentId = this.currentStudentId;
       const sub = document.getElementById('quick-topic-subject')?.value || 'Science';
       const title = document.getElementById('quick-topic-title')?.value || (sub === 'Science' ? 'Science Explorer' : 'Homework Study Unit');
@@ -5078,6 +6144,7 @@ Return strict raw JSON with:
     }
 
     openTopicAssistantModal() {
+      if (!this.session || this.session.role !== 'parent') return;
       const student = this.getStudent();
       this.openModal(`
         <div class="space-y-4 text-left">
@@ -5142,6 +6209,7 @@ Return strict raw JSON with:
     }
 
     buildFromTopicAssistant() {
+      if (!this.session || this.session.role !== 'parent') return;
       const studentId = this.currentStudentId;
       const sub = document.getElementById('assistant-subject')?.value || 'General Studies';
       const title = document.getElementById('assistant-title')?.value || (sub + ' Exploration');
@@ -5199,6 +6267,7 @@ Return strict raw JSON with:
     }
 
     saveProfileNames() {
+      if (!this.session || this.session.role !== 'parent') return;
       const esInput = document.getElementById('profile-name-es');
       const msInput = document.getElementById('profile-name-ms');
       if (esInput) setProfileDisplayName('student_es', esInput.value);
@@ -5209,6 +6278,7 @@ Return strict raw JSON with:
     }
 
     saveApiKey() {
+      if (!this.session || this.session.role !== 'parent') return;
       const input = document.getElementById('gemini-key-input');
       if (input && input.value.trim()) {
         setGeminiApiKey(input.value);
@@ -5220,12 +6290,54 @@ Return strict raw JSON with:
     }
 
     clearApiKey() {
+      if (!this.session || this.session.role !== 'parent') return;
       setGeminiApiKey('');
       alert('API Key removed. DadWork will now use smart simulation.');
       this.renderCurrentView();
     }
 
+    async handleSaveStudentPins() {
+      if (!this.session || this.session.role !== 'parent') return;
+      const esPin = document.getElementById('setting-pin-es')?.value?.trim();
+      const msPin = document.getElementById('setting-pin-ms')?.value?.trim();
+      try {
+        if (esPin) await DadWorkAuth.updateStudentPin('student_es', esPin);
+        if (msPin) await DadWorkAuth.updateStudentPin('student_ms', msPin);
+        if (!esPin && !msPin) {
+          alert('Enter a 4-digit PIN for one or both student profiles.');
+          return;
+        }
+        alert('Student PIN(s) updated securely.');
+        this.renderCurrentView();
+      } catch (err) {
+        alert(sanitizeErrorMessage(err?.message));
+      }
+    }
+
+    handleSaveFirebaseConfig() {
+      if (!this.session || this.session.role !== 'parent') return;
+      const apiKey = document.getElementById('fb-api-key')?.value?.trim() || FirebaseAuthAdapter.getConfig()?.apiKey || '';
+      const projectId = document.getElementById('fb-project-id')?.value?.trim() || '';
+      const authDomain = document.getElementById('fb-auth-domain')?.value?.trim() || '';
+      const appId = document.getElementById('fb-app-id')?.value?.trim() || '';
+      try {
+        FirebaseAuthAdapter.saveConfig({ apiKey, projectId, authDomain, appId });
+        alert('Firebase Web config saved! Parent Sign In / Sign Up will now authenticate against Firebase Auth.');
+        this.renderCurrentView();
+      } catch (err) {
+        alert(sanitizeErrorMessage(err?.message));
+      }
+    }
+
+    handleClearFirebaseConfig() {
+      if (!this.session || this.session.role !== 'parent') return;
+      FirebaseAuthAdapter.clearConfig();
+      alert('Firebase config removed. Reverted to Local Demo Auth.');
+      this.renderCurrentView();
+    }
+
     exportData() {
+      if (!this.session || this.session.role !== 'parent') return;
       const activeUnits = this.getStudentUnits(this.currentStudentId).map(u =>
         sanitizeUnitObject(u, this.currentStudentId, true)
       ).filter(Boolean);
@@ -5239,9 +6351,10 @@ Return strict raw JSON with:
     }
 
     resetDefaults() {
+      if (!this.session || this.session.role !== 'parent') return;
       if (confirm("Reset homework units back to default sample units?")) {
         localStorage.removeItem(STORAGE_KEY_UNITS);
-        this.units = [...INITIAL_UNITS];
+        this.units = JSON.parse(JSON.stringify(INITIAL_UNITS));
         this.saveUnits();
         this.renderCurrentView();
       }
