@@ -4,17 +4,203 @@
 (function() {
   'use strict';
 
+  // ==========================================
+  // 0. SECURITY, SANITIZATION & PROFILE HELPERS (ADR-001 / ADR-002)
+  // ==========================================
+  const STORAGE_KEY_PROFILE_NAMES = 'dadwork_profile_names';
+  const DEFAULT_PROFILE_NAMES = {
+    student_ms: 'Middle School Student',
+    student_es: 'Elementary Student'
+  };
+
+  function escapeHtml(value) {
+    if (value === null || value === undefined) return '';
+    return String(value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;')
+      .replace(/`/g, '&#96;');
+  }
+
+  function sanitizeImageSrc(uri) {
+    if (!uri || typeof uri !== 'string') return '';
+    const trimmed = uri.trim();
+    if (/^data:image\/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+      return trimmed;
+    }
+    if (/^(?:\.\/)?[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*\.(?:png|jpg|jpeg|webp|gif)$/i.test(trimmed)) {
+      return trimmed;
+    }
+    return '';
+  }
+
+  function sanitizeDownloadUri(uri) {
+    if (!uri || typeof uri !== 'string') return '';
+    const trimmed = uri.trim();
+    if (/^blob:(https?:\/\/[A-Za-z0-9.-]+(?::\d+)?|null)\/[A-Za-z0-9-]+$/i.test(trimmed)) return trimmed;
+    if (/^data:(application\/pdf|video\/(mp4|webm|quicktime)|text\/plain);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+      return trimmed;
+    }
+    return '';
+  }
+
+  function sanitizeErrorMessage(msg) {
+    const raw = msg ? String(msg) : 'Unexpected error occurred.';
+    return raw
+      .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED_KEY]')
+      .replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]')
+      .slice(0, 240);
+  }
+
+  function sanitizePiiText(text) {
+    if (!text || typeof text !== 'string') return '';
+    return text
+      .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[EMAIL]')
+      .replace(/\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b/g, '[PHONE]')
+      .replace(/\b\d{3}-\d{2}-\d{4}\b/g, '[REDACTED_ID]');
+  }
+
+  function normalizeStudentId(id) {
+    if (id === 'caleb' || id === 'student_ms') return 'student_ms';
+    if (id === 'christian' || id === 'student_es') return 'student_es';
+    return 'student_es';
+  }
+
+  function getProfileDisplayName(studentId) {
+    const norm = normalizeStudentId(studentId);
+    try {
+      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY_PROFILE_NAMES) || '{}');
+      const custom = saved && typeof saved[norm] === 'string' ? saved[norm].trim() : '';
+      if (custom) return custom.slice(0, 24);
+    } catch (e) {}
+    return DEFAULT_PROFILE_NAMES[norm];
+  }
+
+  function setProfileDisplayName(studentId, name) {
+    const norm = normalizeStudentId(studentId);
+    try {
+      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY_PROFILE_NAMES) || '{}');
+      const clean = (name || '').trim().slice(0, 24);
+      if (clean) {
+        saved[norm] = clean;
+      } else {
+        delete saved[norm];
+      }
+      localStorage.setItem(STORAGE_KEY_PROFILE_NAMES, JSON.stringify(saved));
+    } catch (e) {}
+  }
+
+  function sanitizeUnitObject(raw, fallbackStudentId = 'student_es', stripMedia = false) {
+    if (!raw || typeof raw !== 'object') return null;
+    const studentId = normalizeStudentId(raw.studentId || fallbackStudentId);
+    const rawId = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `unit_${studentId}_${Date.now()}`;
+    const safeId = rawId
+      .replace(/caleb/gi, 'ms')
+      .replace(/christian/gi, 'es')
+      .replace(/[^A-Za-z0-9_-]/g, '_');
+
+    const diagramType = (raw.diagramType === 'insect' || raw.diagramType === 'flower') ? raw.diagramType : null;
+    const sg = raw.studyGuide && typeof raw.studyGuide === 'object' ? raw.studyGuide : {};
+    const keyRules = Array.isArray(sg.keyRules) ? sg.keyRules.slice(0, 12).map(r => String(r || '')) : [];
+
+    const memorizationItems = Array.isArray(raw.memorizationItems)
+      ? raw.memorizationItems.slice(0, 20).map(item => ({
+          term: String(item?.term || ''),
+          definition: String(item?.definition || ''),
+          type: item?.type === 'spelling' ? 'spelling' : 'flashcard'
+        }))
+      : [];
+
+    const quizQuestions = Array.isArray(raw.quizQuestions)
+      ? raw.quizQuestions.slice(0, 10).map((q, idx) => ({
+          id: String(q?.id || `q${idx + 1}`).replace(/[^A-Za-z0-9_-]/g, ''),
+          type: q?.type === 'text' ? 'text' : 'multiple-choice',
+          diagramType: (q?.diagramType === 'insect' || q?.diagramType === 'flower') ? q.diagramType : undefined,
+          activeMarker: typeof q?.activeMarker === 'string' ? q.activeMarker.replace(/[^A-E]/g, '').slice(0, 1) : undefined,
+          question: String(q?.question || ''),
+          options: Array.isArray(q?.options) ? q.options.slice(0, 6).map(o => String(o || '')) : [],
+          correctIndex: Number.isInteger(q?.correctIndex) ? q.correctIndex : 0,
+          wordToSpell: q?.wordToSpell ? String(q.wordToSpell) : undefined,
+          explanation: String(q?.explanation || '')
+        }))
+      : [];
+
+    const attempts = Array.isArray(raw.attempts)
+      ? raw.attempts.slice(0, 50).map((att, idx) => ({
+          attemptNumber: Number(att?.attemptNumber) || (idx + 1),
+          timestamp: String(att?.timestamp || new Date().toISOString()),
+          score: Number(att?.score) || 0,
+          total: Number(att?.total) || 1,
+          percentage: Math.min(100, Math.max(0, Number(att?.percentage) || 0)),
+          timeSeconds: Math.max(0, Number(att?.timeSeconds) || 0),
+          pacingVerdict: ['thoughtful', 'tooFast', 'steady'].includes(att?.pacingVerdict) ? att.pacingVerdict : 'steady',
+          dadFeedback: String(att?.dadFeedback || '')
+        }))
+      : [];
+
+    let sourcePages = [];
+    let sourcePhotoUrl = null;
+    if (!stripMedia && Array.isArray(raw.sourcePages)) {
+      sourcePages = raw.sourcePages.slice(0, 15).map((p, idx) => {
+        if (typeof p === 'string') {
+          const safe = sanitizeImageSrc(p);
+          return safe || null;
+        }
+        if (p && typeof p === 'object') {
+          const safeImg = sanitizeImageSrc(p.data || '');
+          const opaqueLabel = p.isPdf ? `PDF Document ${idx + 1}` : p.isDocx || p.isDoc ? `Word Document ${idx + 1}` : p.isVideo ? `Video Scan ${idx + 1}` : p.isTxt ? `Text File ${idx + 1}` : `Page ${idx + 1}`;
+          return {
+            data: safeImg,
+            name: opaqueLabel,
+            mimeType: safeImg ? 'image/jpeg' : String(p.mimeType || ''),
+            sizeFormatted: String(p.sizeFormatted || ''),
+            isPdf: !!p.isPdf,
+            isDocx: !!p.isDocx,
+            isDoc: !!p.isDoc,
+            isTxt: !!p.isTxt,
+            isVideo: !!p.isVideo,
+            textPreview: sanitizePiiText(String(p.textPreview || '')).slice(0, 180)
+          };
+        }
+        return null;
+      }).filter(Boolean);
+      sourcePhotoUrl = sanitizeImageSrc(raw.sourcePhotoUrl || '') || (sourcePages[0]?.data || (typeof sourcePages[0] === 'string' ? sourcePages[0] : null)) || null;
+    }
+
+    return {
+      id: safeId,
+      studentId,
+      title: String(raw.title || 'Study Unit').slice(0, 140),
+      subject: String(raw.subject || 'General Studies').slice(0, 60),
+      notes: String(raw.notes || '').slice(0, 500),
+      diagramType,
+      dateAdded: String(raw.dateAdded || new Date().toISOString().split('T')[0]).slice(0, 20),
+      sourcePhotoUrl,
+      sourcePages,
+      studyGuide: {
+        summary: String(sg.summary || ''),
+        keyRules,
+        dadExample: String(sg.dadExample || '')
+      },
+      memorizationItems,
+      quizQuestions,
+      attempts
+    };
+  }
+
   // Global error safety shield
   window.addEventListener('error', function(e) {
-    console.error('DadWork Runtime Error:', e);
+    console.error('DadWork Runtime Error:', sanitizeErrorMessage(e?.message || 'Error'));
     const main = document.getElementById('app-main');
     if (main && !main.innerHTML.trim()) {
       main.innerHTML = `
         <div style="max-width: 500px; margin: 40px auto; padding: 24px; background: #fff1f2; border: 2px solid #fecdd3; border-radius: 16px; font-family: sans-serif; text-align: center;">
           <h3 style="color: #9f1239; margin-bottom: 8px;">DadWork App Notice</h3>
-          <p style="color: #4c0519; font-size: 14px; margin-bottom: 16px;">${e.message || 'Error initializing app'}</p>
-          <button onclick="localStorage.clear(); location.reload();" style="padding: 8px 16px; background: #e11d48; color: white; border: none; border-radius: 8px; font-weight: bold; cursor: pointer;">
-            Reset Local Data & Reload
+          <p style="color: #4c0519; font-size: 14px; margin-bottom: 16px;">${escapeHtml(sanitizeErrorMessage(e?.message || 'Error initializing app'))}</p>
+          <button type="button" data-action="reset-reload" style="padding: 8px 16px; background: #e11d48; color: white; border: none; border-radius: 8px; font-weight: bold; cursor: pointer;">
+            Reset Local Data &amp; Reload
           </button>
         </div>
       `;
@@ -25,9 +211,9 @@
   // 1. PROFILES & TAILORED DAD HUMOR DATA
   // ==========================================
   const STUDENTS = {
-    caleb: {
-      id: 'caleb',
-      name: 'Caleb',
+    student_ms: {
+      id: 'student_ms',
+      get name() { return getProfileDisplayName('student_ms'); },
       gradeLevel: 'Middle School',
       theme: {
         primary: '#2563eb',
@@ -49,15 +235,15 @@
       dadTone: 'Sarcastic-affectionate sports coach dad who loves gaming and superhero banter',
       dialogue: {
         welcome: [
-          "What's good, Caleb! Ready to drop a 40-point game on this homework packet?",
+          "What's good, Champ! Ready to drop a 40-point game on this homework packet?",
           "Suit up, Avenger! Today's mission: conquering this study guide.",
           "Fortnite lobby is closed until this unit is 100% complete, captain!",
           "Time for the main event! In this corner: Middle School homework. In the other: The Champ!"
         ],
         lessonIntro: [
-          "Alright Caleb, gather round the kitchen table. Let's break this down like game film.",
+          "Alright, gather round the kitchen table. Let's break this down like game film.",
           "Here's the tactical playbook. Read through this before you go rushing onto the field.",
-          "Tony Stark didn't build the Iron Man suit in 5 minutes, Caleb. Check out how this works first."
+          "Tony Stark didn't build the Iron Man suit in 5 minutes. Check out how this works first."
         ],
         pacingEncouragement: {
           thoughtful: [
@@ -98,9 +284,9 @@
       ]
     },
 
-    christian: {
-      id: 'christian',
-      name: 'Christian',
+    student_es: {
+      id: 'student_es',
+      get name() { return getProfileDisplayName('student_es'); },
       gradeLevel: 'Elementary School',
       theme: {
         primary: '#f59e0b',
@@ -122,10 +308,10 @@
       dadTone: 'Goofy, big-hearted cartoon dad who loves silly sound effects, superhero sidekick banter, and high energy',
       dialogue: {
         welcome: [
-          "Zoo-Wee Mama, Christian! Look who entered the study cave today!",
+          "Zoo-Wee Mama! Look who entered the study cave today!",
           "Captain Man and Kid Danger need your super brain to crack this homework packet!",
           "BEE-DOO BEE-DOO! Homework alert! Get your banana snack and let's roll!",
-          "Bark Knight reporting for duty! Sniffing out 100% scores with Christian!"
+          "Bark Knight reporting for duty! Sniffing out 100% scores today!"
         ],
         lessonIntro: [
           "Alright little dude, Dad's pulling up a chair! Let's solve this packet like a Dog Man comic strip.",
@@ -337,10 +523,10 @@
     const border = isActive ? '#ffffff' : '#f8fafc';
     const scale = isActive ? 'scale(1.25)' : 'scale(1)';
     const cursor = isInteractive ? 'cursor-pointer' : 'pointer-events-none';
-    const clickHandler = isInteractive ? `onclick="window.DadApp.selectDiagramPart('${diagramType}', '${letter}')"` : '';
+    const dataAttrs = isInteractive ? `data-action="select-diagram-part" data-diagram-type="${escapeHtml(diagramType)}" data-part-id="${escapeHtml(letter)}"` : '';
 
     return `
-      <g class="${cursor} transition-transform" style="transform-origin: ${cx}px ${cy}px; transform: ${scale};" ${clickHandler}>
+      <g class="${cursor} transition-transform" style="transform-origin: ${cx}px ${cy}px; transform: ${scale};" ${dataAttrs}>
         <circle cx="${cx}" cy="${cy}" r="17" fill="${bg}" stroke="${border}" stroke-width="3" filter="drop-shadow(0 2px 4px rgba(0,0,0,0.2))"/>
         <text x="${cx}" y="${cy + 5}" fill="#ffffff" font-size="13" font-weight="900" text-anchor="middle" font-family="sans-serif">
           ${letter}
@@ -352,8 +538,8 @@
   // Pre-loaded units including interactive visual biology units!
   const INITIAL_UNITS = [
     {
-      id: 'unit_christian_science_1',
-      studentId: 'christian',
+      id: 'unit_es_science_1',
+      studentId: 'student_es',
       title: 'Insect Anatomy: 3 Body Parts & Bug Identification',
       subject: 'Science',
       diagramType: 'insect',
@@ -432,8 +618,8 @@
     },
 
     {
-      id: 'unit_caleb_biology_1',
-      studentId: 'caleb',
+      id: 'unit_ms_biology_1',
+      studentId: 'student_ms',
       title: 'Plant Biology: Flower Anatomy & Reproduction',
       subject: 'Science',
       diagramType: 'flower',
@@ -513,8 +699,8 @@
     },
 
     {
-      id: 'unit_christian_math_1',
-      studentId: 'christian',
+      id: 'unit_es_math_1',
+      studentId: 'student_es',
       title: 'Adding 2-Digit Numbers with Regrouping',
       subject: 'Math',
       dateAdded: '2026-10-14',
@@ -595,7 +781,7 @@
           percentage: 80,
           timeSeconds: 154,
           pacingVerdict: 'thoughtful',
-          dadFeedback: "Big improvement! Christian took his time, double checked the Ones column, and scored an 80%! One more to 100%!"
+          dadFeedback: "Big improvement! Our Elementary Hero took his time, double checked the Ones column, and scored an 80%! One more to 100%!"
         },
         {
           attemptNumber: 3,
@@ -611,8 +797,8 @@
     },
 
     {
-      id: 'unit_caleb_math_1',
-      studentId: 'caleb',
+      id: 'unit_ms_math_1',
+      studentId: 'student_ms',
       title: 'Pre-Algebra: Solving One-Step Equations',
       subject: 'Math',
       dateAdded: '2026-10-13',
@@ -660,7 +846,7 @@
         {
           id: 'cq4',
           type: 'multiple-choice',
-          question: "In FIFA, Caleb scored 3 times as many goals as his opponent (3g). If Caleb scored 6 goals (3g = 6), how many did his opponent score?",
+          question: "In FIFA, Our striker scored 3 times as many goals as his opponent (3g). If he scored 6 goals (3g = 6), how many did his opponent score?",
           options: ["g = 2", "g = 3", "g = 18", "g = 9"],
           correctIndex: 0,
           explanation: "3g = 6 -> divide by 3 -> g = 2 goals!"
@@ -693,7 +879,7 @@
           percentage: 80,
           timeSeconds: 180,
           pacingVerdict: 'thoughtful',
-          dadFeedback: "Much better pace! Caleb isolated the variables with confidence. One small math slip on problem 5."
+          dadFeedback: "Much better pace! Nice pacing! Isolated the variables with confidence. One small math slip on problem 5."
         },
         {
           attemptNumber: 3,
@@ -720,9 +906,9 @@
           <div class="text-4xl mb-2">🎯</div>
           <h4 class="font-bold text-slate-800 text-lg">No Quiz Attempts Yet</h4>
           <p class="text-slate-500 text-sm max-w-sm mx-auto mb-4">
-            Once ${student.name} completes the quiz for this unit, you'll see a complete progression graph showing how their score and pacing improve across Attempt 1, 2, 3, and beyond!
+            Once ${escapeHtml(student.name)} completes the quiz for this unit, you'll see a complete progression graph showing how their score and pacing improve across Attempt 1, 2, 3, and beyond!
           </p>
-          <button onclick="window.DadApp.startQuiz('${unit.id}')" class="px-5 py-2.5 rounded-xl font-bold text-white bg-blue-600 hover:bg-blue-700 shadow-md transition-all active:scale-95">
+          <button type="button" data-action="start-quiz" data-unit-id="${escapeHtml(unit.id)}" class="px-5 py-2.5 rounded-xl font-bold text-white bg-blue-600 hover:bg-blue-700 shadow-md transition-all active:scale-95">
             Take First Quiz Attempt
           </button>
         </div>
@@ -743,12 +929,12 @@
           <div>
             <div class="flex items-center gap-2 mb-1">
               <span class="text-xs font-black uppercase tracking-wider px-2.5 py-1 rounded-full ${unit.subject === 'Math' ? 'bg-indigo-100 text-indigo-700' : unit.subject === 'Spelling' ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-800'}">
-                ${unit.subject}
+                ${escapeHtml(unit.subject)}
               </span>
-              <span class="text-xs text-slate-500 font-medium">${unit.dateAdded}</span>
+              <span class="text-xs text-slate-500 font-medium">${escapeHtml(unit.dateAdded)}</span>
             </div>
-            <h3 class="text-xl font-extrabold text-slate-900">${unit.title}</h3>
-            <p class="text-sm text-slate-600 mt-0.5">${unit.notes || 'Interactive study unit with quizzes and memorization exercises.'}</p>
+            <h3 class="text-xl font-extrabold text-slate-900">${escapeHtml(unit.title)}</h3>
+            <p class="text-sm text-slate-600 mt-0.5">${escapeHtml(unit.notes || 'Interactive study unit with quizzes and memorization exercises.')}</p>
           </div>
 
           <div class="flex items-center gap-3">
@@ -758,9 +944,9 @@
             </div>
             <div class="text-center px-4 py-2 rounded-xl border ${latestAttempt.percentage >= 80 ? 'bg-emerald-50 border-emerald-200 text-emerald-900' : 'bg-amber-50 border-amber-200 text-amber-900'}">
               <div class="text-xs uppercase font-semibold">Latest Score</div>
-              <div class="text-2xl font-black">${latestAttempt.percentage}% <span class="text-xs font-normal">(${latestAttempt.score}/${latestAttempt.total})</span></div>
+              <div class="text-2xl font-black">${Number(latestAttempt.percentage)}% <span class="text-xs font-normal">(${Number(latestAttempt.score)}/${Number(latestAttempt.total)})</span></div>
             </div>
-            <button onclick="window.DadApp.startQuiz('${unit.id}')" class="px-4 py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl shadow-md transition-all active:scale-95 flex items-center gap-2 text-sm">
+            <button type="button" data-action="start-quiz" data-unit-id="${escapeHtml(unit.id)}" class="px-4 py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl shadow-md transition-all active:scale-95 flex items-center gap-2 text-sm">
               <span>📝 Retake (Attempt #${attempts.length + 1})</span>
             </button>
           </div>
@@ -773,7 +959,7 @@
                 <span>📈</span>
                 <span>Attempt-by-Attempt Score & Pacing Curve</span>
               </h4>
-              <p class="text-xs text-slate-500">Tracking ${student.name}'s performance progression across each attempt</p>
+              <p class="text-xs text-slate-500">Tracking ${escapeHtml(student.name)}'s performance progression across each attempt</p>
             </div>
             <div class="flex items-center gap-2">
               ${hasMultipleAttempts ? `
@@ -796,8 +982,8 @@
               <strong class="font-bold text-amber-950">Dad's Pacing Rule of Thumb:</strong> 
               Notice how higher scores consistently align with spending thoughtful seconds per question. 
               ${latestAttempt.pacingVerdict === 'thoughtful' 
-                ? `<span class="font-bold text-emerald-800">${student.name} took their time (${formatSeconds(latestAttempt.timeSeconds)}) and showed true mastery!</span>`
-                : `<span class="font-bold text-rose-800">${student.name} zoomed quickly (${formatSeconds(latestAttempt.timeSeconds)}). Encourage them to slow down and check their answers on the next attempt!</span>`
+                ? `<span class="font-bold text-emerald-800">${escapeHtml(student.name)} took their time (${formatSeconds(latestAttempt.timeSeconds)}) and showed true mastery!</span>`
+                : `<span class="font-bold text-rose-800">${escapeHtml(student.name)} zoomed quickly (${formatSeconds(latestAttempt.timeSeconds)}). Encourage them to slow down and check their answers on the next attempt!</span>`
               }
             </div>
           </div>
@@ -856,7 +1042,7 @@
                       <span class="text-base select-none">💬</span>
                       <div>
                         <strong class="font-bold text-slate-900">Dad's Commentary:</strong>
-                        <span class="italic text-slate-600">"${att.dadFeedback}"</span>
+                        <span class="italic text-slate-600">"${escapeHtml(att.dadFeedback)}"</span>
                       </div>
                     </div>
                   ` : ''}
@@ -900,7 +1086,7 @@
       areaD = `${pathD} L ${points[points.length - 1].x} ${paddingTop + chartHeight} L ${points[0].x} ${paddingTop + chartHeight} Z`;
     }
 
-    const primaryColor = student.id === 'caleb' ? '#2563eb' : '#f59e0b';
+    const primaryColor = student.id === 'student_ms' ? '#2563eb' : '#f59e0b';
 
     return `
       <svg viewBox="0 0 ${width} ${height}" class="w-full max-w-[640px] mx-auto overflow-visible select-none" style="min-width: 320px;">
@@ -1005,7 +1191,7 @@
         return matches.map(m => m.replace(/<[^>]+>/g, '')).join(' ').trim();
       }
     } catch (e) {
-      console.warn('Fallback docx parsing error:', e);
+      console.warn('Fallback docx parsing error:', sanitizeErrorMessage(e?.message));
     }
     return '';
   }
@@ -1028,19 +1214,23 @@
         return textParts.join('\n');
       }
     } catch (e) {
-      console.warn('PDF text extraction error:', e);
+      console.warn('PDF text extraction error:', sanitizeErrorMessage(e?.message));
     }
     return '';
   }
 
   function compressImageFile(file, maxDim = 1400, quality = 0.82) {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = (e) => {
         const img = new Image();
         img.onload = () => {
           let w = img.width;
           let h = img.height;
+          if (!w || !h) {
+            reject(new Error('Image has invalid dimensions and could not be processed safely.'));
+            return;
+          }
           if (w > maxDim || h > maxDim) {
             if (w > h) {
               h = Math.round((h * maxDim) / w);
@@ -1054,13 +1244,19 @@
           canvas.width = w;
           canvas.height = h;
           const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            reject(new Error('Canvas context unavailable for EXIF metadata stripping.'));
+            return;
+          }
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, w, h);
           ctx.drawImage(img, 0, 0, w, h);
           resolve(canvas.toDataURL('image/jpeg', quality));
         };
-        img.onerror = () => resolve(e.target.result || '');
+        img.onerror = () => reject(new Error('Unsupported or unreadable image format (e.g., HEIC). Please upload JPEG, PNG, or WEBP.'));
         img.src = e.target.result;
       };
-      reader.onerror = () => resolve('');
+      reader.onerror = () => reject(new Error('Could not read image file.'));
       reader.readAsDataURL(file);
     });
   }
@@ -1068,10 +1264,13 @@
   async function testGeminiApiKey(key) {
     if (!key || !key.trim()) return { ok: false, message: 'Please enter a Gemini API Key.' };
     try {
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${key.trim()}`;
+      const endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent';
       const response = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': key.trim()
+        },
         body: JSON.stringify({
           contents: [{ parts: [{ text: "Hello! Reply with the single word 'READY'." }] }]
         })
@@ -1082,11 +1281,11 @@
           const errData = await response.json();
           errMsg = errData.error?.message || errMsg;
         } catch(je) {}
-        return { ok: false, message: `Google Gemini API Error (${response.status}): ${errMsg}` };
+        return { ok: false, message: `Google Gemini API Error (${response.status}): ${sanitizeErrorMessage(errMsg)}` };
       }
       return { ok: true, message: 'Connection verified! Gemini 1.5 Flash Vision is active and ready to read your homework packets.' };
     } catch (e) {
-      return { ok: false, message: e.message || 'Network connection failed' };
+      return { ok: false, message: sanitizeErrorMessage(e?.message || 'Network connection failed') };
     }
   }
 
@@ -1096,27 +1295,31 @@
       throw new Error("NO_API_KEY");
     }
 
+    const normStudentId = normalizeStudentId(preferredStudentId);
+    const isMiddleSchool = normStudentId === 'student_ms';
     const pageCount = pages ? pages.length : 1;
     const promptText = `
-You are the AI engine for "DadWork", an interactive homework app built by a loving dad for his two sons:
-- Caleb: Middle School. Interests: Marvel movies (Avengers, Spider-Man, Iron Man), Soccer & FIFA, WWE wrestling, NBA basketball, NFL football, video games (Fortnite, Rocket League).
-- Christian: Elementary School. Interests: TV shows (Henry Danger / Captain Man), Roblox games (Dandy's World), Minions movies (bananas, silly laughs), Peppa Pig (Daddy Pig muddy puddles), books (Dog Man by Dav Pilkey, Diary of a Wimpy Kid "Zoo-Wee Mama!").
+You are the AI engine for "DadWork", an interactive homework app for two student profiles:
+- "student_ms" (Middle School). Interests: Marvel movies (Avengers, Spider-Man, Iron Man), Soccer & FIFA, WWE wrestling, NBA basketball, NFL football, video games (Fortnite, Rocket League).
+- "student_es" (Elementary School). Interests: TV shows (Henry Danger / Captain Man), Roblox games (Dandy's World), Minions movies (bananas, silly laughs), Peppa Pig (Daddy Pig muddy puddles), books (Dog Man by Dav Pilkey, Diary of a Wimpy Kid "Zoo-Wee Mama!").
 
-ANALYZE THIS MULTI-PAGE HOMEWORK PACKET / STUDY GUIDE / ATTACHED FILES (Containing ${pageCount} file(s)/page(s): photos, videos, PDFs, or Word documents):
-1. Review all pages, documents, photos, handwriting, and attached materials in order.
+PRIVACY RULE: Do NOT extract, repeat, or include any student full names, first/last names, school names, teacher names, home addresses, phone numbers, emails, or birthdates anywhere in the JSON output.
+
+ANALYZE THIS MULTI-PAGE HOMEWORK PACKET / STUDY GUIDE / ATTACHED FILES (Containing ${pageCount} file(s)/page(s)):
+1. Review all pages, documents, photos, and attached materials in order.
 2. Check if the homework is a BIOLOGICAL or SCIENTIFIC DIAGRAM to label (e.g., insect/bug parts, flower parts, plant/tree, cell, or human organ).
-   If so, set "diagramType" to "insect" or "flower" or "custom". If not, set "diagramType" to null.
-3. Identify who this homework belongs to (either "caleb" or "christian"). Look at student name handwriting, document headers, grade level, topic difficulty. Default to "${preferredStudentId || 'christian'}".
+   If so, set "diagramType" to "insect" or "flower". If not, set "diagramType" to null.
+3. Assign "studentId" to "${normStudentId}" unless grade-level difficulty clearly indicates "${isMiddleSchool ? 'student_es' : 'student_ms'}".
 4. Identify School Subject ("Math", "Spelling", "Vocabulary", "Science", "Social Studies", "Reading", etc.).
-5. Determine a clear, accurate Unit Title summarizing the actual topic of the homework.
+5. Determine a clear, accurate Unit Title summarizing the actual topic of the homework (without personal names).
 6. Synthesize the whole packet / document:
-   a) A unified study guide / kitchen table lesson explaining how to perform all exercises across the packet/document. Use dad humor tailored to ${preferredStudentId === 'caleb' ? "Caleb's interests (Marvel, FIFA, Fortnite)" : "Christian's interests (Minions, Dog Man, Henry Danger)"}.
+   a) A unified study guide / kitchen table lesson explaining how to perform all exercises across the packet/document. Use dad humor tailored to ${isMiddleSchool ? "Middle School interests (Marvel, FIFA, Fortnite)" : "Elementary School interests (Minions, Dog Man, Henry Danger)"}.
    b) 4 to 8 key memorization items / flashcards / vocabulary rules directly extracted from the homework.
    c) A comprehensive quiz with between 5 and 10 questions (never more than 10) directly testing the exact exercises and problems from the packet. If it is a biological diagram, include diagram identification questions with "diagramType" and "activeMarker" (A, B, C, D, E).
 
 Return strict raw JSON with:
 {
-  "studentId": "caleb" | "christian",
+  "studentId": "student_ms" | "student_es",
   "subject": "Math" | "Spelling" | "Science" | "Social Studies" | "Reading" | "...",
   "diagramType": "insect" | "flower" | null,
   "title": "Title",
@@ -1144,41 +1347,51 @@ Return strict raw JSON with:
 }
 `;
 
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`;
+    const endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent';
 
     const parts = [{ text: promptText }];
-    pages.forEach(p => {
+    pages.forEach((p, idx) => {
+      const safeDocLabel = `Document ${idx + 1}`;
       if (p.extractedText && (p.isDocx || p.isDoc || p.isTxt)) {
         parts.push({
-          text: `\n\n=== ATTACHED HOMEWORK DOCUMENT: "${p.name || 'document'}" ===\n${p.extractedText}\n=== END DOCUMENT ===\n`
+          text: `\n\n=== ATTACHED HOMEWORK ${safeDocLabel} ===\n${sanitizePiiText(p.extractedText)}\n=== END DOCUMENT ===\n`
         });
       } else if (p.isPdf) {
         if (p.extractedText) {
           parts.push({
-            text: `\n\n=== EXTRACTED PDF TEXT FROM "${p.name || 'document.pdf'}": ===\n${p.extractedText}\n=== END PDF TEXT ===\n`
+            text: `\n\n=== EXTRACTED PDF TEXT (${safeDocLabel}) ===\n${sanitizePiiText(p.extractedText)}\n=== END PDF TEXT ===\n`
           });
         }
-        const base64Clean = p.data.includes('base64,') ? p.data.split('base64,')[1] : p.data;
-        parts.push({
-          inlineData: {
-            mimeType: 'application/pdf',
-            data: base64Clean
-          }
-        });
+        const pdfPayload = p.transientData || p.data || '';
+        if (pdfPayload) {
+          const base64Clean = pdfPayload.includes('base64,') ? pdfPayload.split('base64,')[1] : pdfPayload;
+          parts.push({
+            inlineData: {
+              mimeType: 'application/pdf',
+              data: base64Clean
+            }
+          });
+        }
       } else {
-        const base64Clean = p.data.includes('base64,') ? p.data.split('base64,')[1] : p.data;
-        parts.push({
-          inlineData: {
-            mimeType: p.mimeType || (p.isVideo ? 'video/mp4' : 'image/jpeg'),
-            data: base64Clean
-          }
-        });
+        const mediaPayload = p.transientData || p.data || '';
+        if (mediaPayload) {
+          const base64Clean = mediaPayload.includes('base64,') ? mediaPayload.split('base64,')[1] : mediaPayload;
+          parts.push({
+            inlineData: {
+              mimeType: p.mimeType || (p.isVideo ? 'video/mp4' : 'image/jpeg'),
+              data: base64Clean
+            }
+          });
+        }
       }
     });
 
     const response = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey
+      },
       body: JSON.stringify({
         contents: [{ parts }],
         generationConfig: { temperature: 0.3, maxOutputTokens: 3000, responseMimeType: "application/json" }
@@ -1191,7 +1404,7 @@ Return strict raw JSON with:
         const errJson = await response.json();
         errDetails = errJson.error?.message || errDetails;
       } catch(je) {}
-      throw new Error(`Google Gemini Error (${response.status}): ${errDetails}`);
+      throw new Error(`Google Gemini Error (${response.status}): ${sanitizeErrorMessage(errDetails)}`);
     }
     const data = await response.json();
     const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
@@ -1199,23 +1412,26 @@ Return strict raw JSON with:
       throw new Error("Gemini returned an empty response candidate.");
     }
     const clean = text.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-    return JSON.parse(clean);
+    const parsed = JSON.parse(clean);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Gemini returned an invalid study unit structure.');
+    }
+    return sanitizeUnitObject(parsed, normStudentId, true);
   }
 
   function simulateMultiPageAnalysis(pages, preferredStudentId) {
-    const isCaleb = preferredStudentId === 'caleb';
+    const isCaleb = normalizeStudentId(preferredStudentId) === 'student_ms';
     const pageCount = pages ? pages.length : 1;
-    const fileNames = (pages || []).map(p => (p.name || '').toLowerCase()).join(' ');
-    const allText = (pages || []).map(p => (p.extractedText || '').toLowerCase()).join(' ');
-    const combined = fileNames + ' ' + allText;
+    const allText = (pages || []).map(p => sanitizePiiText(p.extractedText || '').toLowerCase()).join(' ');
+    const combined = allText;
 
-    const firstDocName = (pages || []).find(p => p.name)?.name?.replace(/\.[^/.]+$/, "") || (isCaleb ? "Plant Biology" : "Insect Anatomy");
+    const firstDocName = isCaleb ? "Middle School Study Packet" : "Elementary Study Packet";
 
     // Math Detection
     if (combined.includes('math') || combined.includes('fraction') || combined.includes('multiply') || combined.includes('algebra') || combined.includes('division')) {
       if (isCaleb) {
         return {
-          studentId: 'caleb',
+          studentId: 'student_ms',
           subject: 'Math',
           diagramType: null,
           title: `Fractions & Proportions (${firstDocName})`,
@@ -1227,7 +1443,7 @@ Return strict raw JSON with:
               "Cross-Multiplication: The ultimate striker pass across the field.",
               "Simplify: Always reduce your final answer to lowest terms for clean points."
             ],
-            dadExample: "If you have 3/4 of a pizza and your brother Christian eats 1/2, convert 1/2 to 2/4. 3/4 - 2/4 = 1/4 pizza left for Dad! High IQ move!"
+            dadExample: "If you have 3/4 of a pizza and your brother eats 1/2, convert 1/2 to 2/4. 3/4 - 2/4 = 1/4 pizza left for Dad! High IQ move!"
           },
           memorizationItems: [
             { term: "Numerator", definition: "Top number showing how many parts we have", type: "flashcard" },
@@ -1256,11 +1472,11 @@ Return strict raw JSON with:
         };
       } else {
         return {
-          studentId: 'christian',
+          studentId: 'student_es',
           subject: 'Math',
           diagramType: null,
           title: `Math Super Mission: ${firstDocName}`,
-          notes: `Parsed ${pageCount} document(s) for Christian's math adventures.`,
+          notes: `Parsed ${pageCount} document(s) for Elementary math adventures.`,
           studyGuide: {
             summary: "Captain Man and Kid Danger are cracking super addition and multiplication codes today!",
             keyRules: [
@@ -1292,7 +1508,7 @@ Return strict raw JSON with:
     // Spelling / Vocab Detection
     if (combined.includes('spell') || combined.includes('vocab') || combined.includes('word') || combined.includes('definition')) {
       return {
-        studentId: isCaleb ? 'caleb' : 'christian',
+        studentId: isCaleb ? 'student_ms' : 'student_es',
         subject: 'Spelling',
         diagramType: null,
         title: `${firstDocName} (Spelling & Vocab Master)`,
@@ -1329,7 +1545,7 @@ Return strict raw JSON with:
     if (isGeography) {
       if (isCaleb) {
         return {
-          studentId: 'caleb',
+          studentId: 'student_ms',
           subject: 'Social Studies',
           diagramType: null,
           title: `World Geography & Global Studies (${firstDocName})`,
@@ -1396,11 +1612,11 @@ Return strict raw JSON with:
         };
       } else {
         return {
-          studentId: 'christian',
+          studentId: 'student_es',
           subject: 'Social Studies',
           diagramType: null,
           title: `Geography Explorer Mission: ${firstDocName}`,
-          notes: `Parsed ${pageCount} document(s) on continents, oceans, and map adventures for Christian.`,
+          notes: `Parsed ${pageCount} document(s) on continents, oceans, and map adventures for our Elementary Hero.`,
           studyGuide: {
             summary: "Captain Man and Kid Danger need your map skills to track villains across all 7 continents and 5 oceans!",
             keyRules: [
@@ -1468,7 +1684,7 @@ Return strict raw JSON with:
     const isFlowerDiagram = /flower|petal|stamen|pistil|sepal|pollin|botany/i.test(combined);
     if (isFlowerDiagram) {
       return {
-        studentId: isCaleb ? 'caleb' : 'christian',
+        studentId: isCaleb ? 'student_ms' : 'student_es',
         subject: 'Science',
         diagramType: 'flower',
         title: `Biology & Plant Reproduction (${firstDocName})`,
@@ -1548,7 +1764,7 @@ Return strict raw JSON with:
     const isInsectDiagram = /insect|bug|thorax|abdomen|antennae|jointed legs|exoskeleton/i.test(combined);
     if (isInsectDiagram) {
       return {
-        studentId: isCaleb ? 'caleb' : 'christian',
+        studentId: isCaleb ? 'student_ms' : 'student_es',
         subject: 'Science',
         diagramType: 'insect',
         title: `Insect Anatomy: Bug Identification (${firstDocName})`,
@@ -1629,11 +1845,11 @@ Return strict raw JSON with:
     const effectiveTopic = isGenericDoc ? (isCaleb ? "STEM Logic & Science Analysis" : "Science & Nature Exploration") : firstDocName;
     const effectiveSubject = isGenericDoc ? 'Science' : 'General Studies';
 
-    return buildSmartStudyUnit(isCaleb ? 'caleb' : 'christian', effectiveSubject, effectiveTopic, `Synthesized ${pageCount} document(s) on ${effectiveTopic}.`);
+    return buildSmartStudyUnit(isCaleb ? 'student_ms' : 'student_es', effectiveSubject, effectiveTopic, `Synthesized ${pageCount} document(s) on ${effectiveTopic}.`);
   }
 
   function buildSmartStudyUnit(studentId, subject, topicTitle, customNotes = '', diagramType = null) {
-    const isCaleb = studentId === 'caleb';
+    const isCaleb = studentId === 'student_ms';
     const cleanTopic = (topicTitle && topicTitle.trim()) ? topicTitle.trim() : (isCaleb ? "Middle School Challenge" : "Elementary Learning Mission");
     const sub = subject || 'General Studies';
 
@@ -1641,11 +1857,11 @@ Return strict raw JSON with:
     if (sub === 'Math' || /math|fraction|division|multiply|addition|subtract|geometry|algebra|number/i.test(cleanTopic)) {
       if (isCaleb) {
         return {
-          studentId: 'caleb',
+          studentId: 'student_ms',
           subject: 'Math',
           diagramType: null,
           title: `Middle School Math: ${cleanTopic}`,
-          notes: customNotes || `Focused math problem solving and equations for Caleb on ${cleanTopic}.`,
+          notes: customNotes || `Focused math problem solving and equations for Middle School on ${cleanTopic}.`,
           studyGuide: {
             summary: "Tactical math gameplan! Like mapping out a fast break in NBA 2K or an Avengers tactical squad formation.",
             keyRules: [
@@ -1706,11 +1922,11 @@ Return strict raw JSON with:
         };
       } else {
         return {
-          studentId: 'christian',
+          studentId: 'student_es',
           subject: 'Math',
           diagramType: null,
           title: `Elementary Math Mission: ${cleanTopic}`,
-          notes: customNotes || `Arithmetic and problem solving unit for Christian on ${cleanTopic}.`,
+          notes: customNotes || `Arithmetic and problem solving unit for Elementary on ${cleanTopic}.`,
           studyGuide: {
             summary: "Captain Man and Kid Danger are cracking super addition, subtraction, and multiplication codes today!",
             keyRules: [
@@ -1718,7 +1934,7 @@ Return strict raw JSON with:
               "Carry the 1 when numbers add up to 10 or more.",
               "Double check your work like Bark Knight sniffing for clues!"
             ],
-            dadExample: "If Christian gets 15 bananas and Gru's Minions steal 6, Christian still has 9 bananas left! Zoo-Wee Mama!"
+            dadExample: "If you get 15 bananas and Gru's Minions steal 6, you still have 9 bananas left! Zoo-Wee Mama!"
           },
           memorizationItems: [
             { term: "Sum", definition: "The total answer when you add numbers together", type: "flashcard" },
@@ -1746,7 +1962,7 @@ Return strict raw JSON with:
             {
               id: 'q3',
               type: 'multiple-choice',
-              question: "If Christian has 60 Dandy's World tokens and buys an item for 25 tokens, how many tokens are left?",
+              question: "If you have 60 Dandy's World tokens and buys an item for 25 tokens, how many tokens are left?",
               options: ["35 tokens", "45 tokens", "30 tokens", "25 tokens"],
               correctIndex: 0,
               explanation: "60 - 25 = 35 tokens! You're dominating the Dandy's World elevators!"
@@ -1776,11 +1992,11 @@ Return strict raw JSON with:
     if (sub === 'Science' || /science|bio|animal|plant|insect|flower|body|cell|habitat|weather|solar|space/i.test(cleanTopic)) {
       if (isCaleb) {
         return {
-          studentId: 'caleb',
+          studentId: 'student_ms',
           subject: 'Science',
           diagramType: diagramType,
           title: `Life Science & Ecology: ${cleanTopic}`,
-          notes: customNotes || `Scientific analysis and lab concepts for Caleb on ${cleanTopic}.`,
+          notes: customNotes || `Scientific analysis and lab concepts for Middle School on ${cleanTopic}.`,
           studyGuide: {
             summary: "Stark Industries lab briefing: nature operates on precise physical laws and ecological energy transfers!",
             keyRules: [
@@ -1841,11 +2057,11 @@ Return strict raw JSON with:
         };
       } else {
         return {
-          studentId: 'christian',
+          studentId: 'student_es',
           subject: 'Science',
           diagramType: diagramType,
           title: `Super Science Mission: ${cleanTopic}`,
-          notes: customNotes || `Elementary science concepts and nature discoveries for Christian on ${cleanTopic}.`,
+          notes: customNotes || `Elementary science concepts and nature discoveries for Elementary on ${cleanTopic}.`,
           studyGuide: {
             summary: "Captain Man and Kid Danger are investigating the wonders of science! Put on your safety goggles!",
             keyRules: [
@@ -1911,11 +2127,11 @@ Return strict raw JSON with:
     if (sub === 'Social Studies' || /geograph|continent|map|history|country|state|capital/i.test(cleanTopic)) {
       if (isCaleb) {
         return {
-          studentId: 'caleb',
+          studentId: 'student_ms',
           subject: 'Social Studies',
           diagramType: null,
           title: `World Geography & Global Studies: ${cleanTopic}`,
-          notes: customNotes || `Global navigation and history studies for Caleb on ${cleanTopic}.`,
+          notes: customNotes || `Global navigation and history studies for Middle School on ${cleanTopic}.`,
           studyGuide: {
             summary: "Tactical map briefing: understand the globe like the Avengers planning an international mission across all 7 continents!",
             keyRules: [
@@ -1959,11 +2175,11 @@ Return strict raw JSON with:
         };
       } else {
         return {
-          studentId: 'christian',
+          studentId: 'student_es',
           subject: 'Social Studies',
           diagramType: null,
           title: `Geography Explorer Mission: ${cleanTopic}`,
-          notes: customNotes || `Continents, oceans, and map reading adventures for Christian on ${cleanTopic}.`,
+          notes: customNotes || `Continents, oceans, and map reading adventures for Elementary on ${cleanTopic}.`,
           studyGuide: {
             summary: "Captain Man and Kid Danger need your map skills to track villains across all 7 continents!",
             keyRules: [
@@ -2010,7 +2226,7 @@ Return strict raw JSON with:
 
     // 4. General Studies / Reading Default
     return {
-      studentId: isCaleb ? 'caleb' : 'christian',
+      studentId: isCaleb ? 'student_ms' : 'student_es',
       subject: 'Reading',
       diagramType: null,
       title: `${cleanTopic} (Mastery Unit)`,
@@ -2145,10 +2361,10 @@ Return strict raw JSON with:
         <div class="quiz-active-card max-w-2xl mx-auto space-y-6">
           <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm flex items-center justify-between gap-3">
             <div class="flex items-center gap-2">
-              <span class="text-xl">${this.student.id === 'caleb' ? '⚡' : '🦸‍♂️'}</span>
+              <span class="text-xl">${this.student.id === 'student_ms' ? '⚡' : '🦸‍♂️'}</span>
               <div>
-                <div class="text-xs font-bold text-slate-800">${this.student.name}'s Quiz</div>
-                <div class="text-[11px] text-slate-500">${this.unit.title}</div>
+                <div class="text-xs font-bold text-slate-800">${escapeHtml(this.student.name)}'s Quiz</div>
+                <div class="text-[11px] text-slate-500">${escapeHtml(this.unit.title)}</div>
               </div>
             </div>
 
@@ -2168,7 +2384,7 @@ Return strict raw JSON with:
           <div class="bg-white rounded-2xl p-6 sm:p-8 border border-slate-200 shadow-sm space-y-6">
             <div class="space-y-2">
               <span class="text-xs font-black uppercase tracking-wider text-slate-400">Question #${this.currentIndex + 1}</span>
-              <h3 class="text-lg sm:text-xl font-black text-slate-900 leading-snug">${q.question}</h3>
+              <h3 class="text-lg sm:text-xl font-black text-slate-900 leading-snug">${escapeHtml(q.question)}</h3>
             </div>
 
             <!-- VISUAL DIAGRAM DISPLAY (IF APPLICABLE) -->
@@ -2176,7 +2392,7 @@ Return strict raw JSON with:
               <div class="p-4 bg-slate-50 rounded-2xl border border-slate-200 text-center space-y-2">
                 <div class="flex items-center justify-between text-[11px] font-bold text-slate-400 uppercase tracking-wider">
                   <span>🔬 Biological Diagram Reference</span>
-                  ${activeMarker ? `<span class="text-rose-600 font-black">Target Pin: [${activeMarker}]</span>` : ''}
+                  ${activeMarker ? `<span class="text-rose-600 font-black">Target Pin: [${escapeHtml(activeMarker)}]</span>` : ''}
                 </div>
                 ${renderBiologicalDiagram(diagramType, activeMarker, false)}
               </div>
@@ -2192,7 +2408,7 @@ Return strict raw JSON with:
               <div class="text-xs text-slate-400 italic">
                 Dad says: "Take your time! Accuracy over speed every time."
               </div>
-              <button id="quiz-next-btn" onclick="window.DadApp.nextQuizQuestion()" class="hidden px-6 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm shadow-md transition-all active:scale-95 flex items-center gap-2">
+              <button type="button" id="quiz-next-btn" data-action="next-quiz-question" class="hidden px-6 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm shadow-md transition-all active:scale-95 flex items-center gap-2">
                 <span>Next Question</span>
                 <span>→</span>
               </button>
@@ -2205,13 +2421,14 @@ Return strict raw JSON with:
     renderMultipleChoice(q) {
       return q.options.map((opt, idx) => `
         <button type="button" 
-                onclick="window.DadApp.submitQuizAnswer(${idx})" 
+                data-action="submit-quiz-answer"
+                data-option-index="${idx}"
                 class="quiz-option-btn w-full text-left p-4 rounded-xl border-2 border-slate-200 hover:border-indigo-400 hover:bg-indigo-50/40 text-sm sm:text-base font-semibold text-slate-800 transition-all active:scale-[0.99] flex items-center gap-3"
                 id="opt-btn-${idx}">
           <span class="w-7 h-7 rounded-lg bg-slate-100 text-slate-600 font-black text-xs flex items-center justify-center flex-shrink-0">
             ${String.fromCharCode(65 + idx)}
           </span>
-          <span class="flex-1">${opt}</span>
+          <span class="flex-1">${escapeHtml(opt)}</span>
         </button>
       `).join('');
     }
@@ -2221,14 +2438,13 @@ Return strict raw JSON with:
         <div class="space-y-3">
           <div class="flex gap-2">
             <input id="quiz-text-answer-input" type="text" placeholder="Type your answer here..." 
-                   class="flex-1 px-4 py-3 rounded-xl border-2 border-slate-200 text-base font-bold text-slate-800 focus:outline-none focus:border-indigo-500 uppercase tracking-wider" 
-                   onkeydown="if(event.key==='Enter') window.DadApp.submitQuizTextAnswer()" />
-            <button type="button" onclick="window.DadApp.submitQuizTextAnswer()" class="px-5 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm shadow-md transition-all active:scale-95">
+                   class="flex-1 px-4 py-3 rounded-xl border-2 border-slate-200 text-base font-bold text-slate-800 focus:outline-none focus:border-indigo-500 uppercase tracking-wider" />
+            <button type="button" data-action="submit-quiz-text" class="px-5 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm shadow-md transition-all active:scale-95">
               Submit
             </button>
           </div>
           ${q.wordToSpell ? `
-            <button type="button" onclick="window.DadApp.speakWord('${q.wordToSpell}')" class="text-xs font-bold text-indigo-600 hover:underline flex items-center gap-1">
+            <button type="button" data-action="speak-word" data-quiz-word="true" class="text-xs font-bold text-indigo-600 hover:underline flex items-center gap-1">
               <span>🔊</span> Listen to word read aloud
             </button>
           ` : ''}
@@ -2307,8 +2523,8 @@ Return strict raw JSON with:
             <span>🎉</span>
             <span>Dad's Live Reaction</span>
           </div>
-          <div class="text-sm font-bold">${randomQuote}</div>
-          ${q.explanation ? `<div class="text-xs text-emerald-700 mt-1">${q.explanation}</div>` : ''}
+          <div class="text-sm font-bold">${escapeHtml(randomQuote)}</div>
+          ${q.explanation ? `<div class="text-xs text-emerald-700 mt-1">${escapeHtml(q.explanation)}</div>` : ''}
         `;
       } else {
         box.className = "p-4 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 space-y-1";
@@ -2317,8 +2533,8 @@ Return strict raw JSON with:
             <span>💡</span>
             <span>Dad's Coaching Hint</span>
           </div>
-          <div class="text-sm font-bold">${randomQuote}</div>
-          <div class="text-xs text-amber-800 mt-1 font-medium">${q.explanation || 'Review the diagram before the next attempt!'}</div>
+          <div class="text-sm font-bold">${escapeHtml(randomQuote)}</div>
+          <div class="text-xs text-amber-800 mt-1 font-medium">${escapeHtml(q.explanation || 'Review the diagram before the next attempt!')}</div>
         `;
       }
     }
@@ -2387,7 +2603,7 @@ Return strict raw JSON with:
             <h2 class="text-3xl font-black text-slate-900 mt-1">
               ${isMastery ? 'Outstanding Job, Champ!' : 'Great Effort! Keep Building!'}
             </h2>
-            <p class="text-sm text-slate-500 mt-1">${this.unit.title}</p>
+            <p class="text-sm text-slate-500 mt-1">${escapeHtml(this.unit.title)}</p>
           </div>
 
           <div class="grid grid-cols-3 gap-3 p-4 bg-slate-50 rounded-2xl border border-slate-200">
@@ -2421,21 +2637,21 @@ Return strict raw JSON with:
               <span>👨‍👦</span>
               <span>Dad's Post-Quiz Report Card</span>
             </div>
-            <div class="text-sm font-bold leading-relaxed">"${att.dadFeedback}"</div>
+            <div class="text-sm font-bold leading-relaxed">"${escapeHtml(att.dadFeedback)}"</div>
           </div>
 
           <div class="flex flex-col sm:flex-row items-center justify-center gap-3 pt-3">
-            <button onclick="window.DadApp.viewUnitProgression('${this.unit.id}')" class="w-full sm:w-auto px-6 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm shadow-md transition-all active:scale-95 flex items-center justify-center gap-2">
+            <button type="button" data-action="view-progression" data-unit-id="${escapeHtml(this.unit.id)}" class="w-full sm:w-auto px-6 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm shadow-md transition-all active:scale-95 flex items-center justify-center gap-2">
               <span>📈</span>
               <span>View Unit Progression Graph</span>
             </button>
 
-            <button onclick="window.DadApp.shareResultToDad('${this.unit.id}', ${att.attemptNumber})" class="w-full sm:w-auto px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm shadow-md transition-all active:scale-95 flex items-center justify-center gap-2">
+            <button type="button" data-action="share-result-dad" data-unit-id="${escapeHtml(this.unit.id)}" data-attempt-number="${Number(att.attemptNumber)}" class="w-full sm:w-auto px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm shadow-md transition-all active:scale-95 flex items-center justify-center gap-2">
               <span>💬</span>
               <span>Text/Send Result to Dad</span>
             </button>
 
-            <button onclick="window.DadApp.startQuiz('${this.unit.id}')" class="w-full sm:w-auto px-5 py-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-sm border border-slate-200 transition-all active:scale-95 flex items-center justify-center gap-2">
+            <button type="button" data-action="start-quiz" data-unit-id="${escapeHtml(this.unit.id)}" class="w-full sm:w-auto px-5 py-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-sm border border-slate-200 transition-all active:scale-95 flex items-center justify-center gap-2">
               <span>🔄 Retake Quiz</span>
             </button>
           </div>
@@ -2508,19 +2724,19 @@ Return strict raw JSON with:
     return `
       <div class="study-session-container space-y-6 max-w-4xl mx-auto">
         <div class="flex items-center justify-between">
-          <button onclick="window.DadApp.navigate('units')" class="inline-flex items-center gap-2 text-sm font-bold text-slate-600 hover:text-slate-900 bg-white px-3.5 py-2 rounded-xl border border-slate-200 shadow-sm transition-all active:scale-95">
+          <button type="button" data-action="navigate" data-view="units" class="inline-flex items-center gap-2 text-sm font-bold text-slate-600 hover:text-slate-900 bg-white px-3.5 py-2 rounded-xl border border-slate-200 shadow-sm transition-all active:scale-95">
             <span>←</span> Back to All Homework Units
           </button>
           <div class="flex items-center gap-2">
             ${packetPages.length > 0 ? `
-              <button onclick="window.DadApp.togglePacketViewer()" class="px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm">
+              <button type="button" data-action="toggle-packet-viewer" class="px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm">
                 <span>📄</span>
                 <span>Original Packet (${packetPages.length} Pages)</span>
               </button>
             ` : ''}
-            <button onclick="window.DadApp.copyUnitShareLink('${unit.id}')" class="px-3 py-1.5 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm">
+            <button type="button" data-action="copy-share-link" data-unit-id="${escapeHtml(unit.id)}" class="px-3 py-1.5 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm">
               <span>📤</span>
-              <span>Send Link to ${student.name}</span>
+              <span>Send Link to ${escapeHtml(student.name)}</span>
             </button>
           </div>
         </div>
@@ -2532,7 +2748,7 @@ Return strict raw JSON with:
               <span>📄</span>
               <span>Original Scanned Packet Pages (${packetPages.length})</span>
             </h4>
-            <button onclick="window.DadApp.togglePacketViewer()" class="text-xs font-bold text-slate-400 hover:text-slate-700">Close ✕</button>
+            <button type="button" data-action="toggle-packet-viewer" class="text-xs font-bold text-slate-400 hover:text-slate-700">Close ✕</button>
           </div>
           <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 max-h-80 overflow-y-auto p-1">
             ${packetPages.map((src, i) => {
@@ -2544,16 +2760,17 @@ Return strict raw JSON with:
                 isDocx: src.includes('.docx') || src.startsWith('data:application/vnd.openxmlformats'),
                 isDoc: src.includes('.doc')
               } : src;
+              const safeName = escapeHtml(p.name || `Item ${i + 1}`);
+              const safeDownload = sanitizeDownloadUri(p.data || '');
+              const safeImg = sanitizeImageSrc(p.data || (typeof src === 'string' ? src : ''));
 
               if (p.isPdf) {
                 return `
                   <div class="rounded-xl border border-rose-200 p-3 bg-rose-50/40 flex flex-col items-center justify-between text-center h-36">
                     <span class="text-3xl mt-1">📄</span>
                     <span class="text-[10px] font-black text-rose-700 uppercase">PDF Document</span>
-                    <span class="text-[10px] font-bold text-slate-700 truncate max-w-[120px]" title="${p.name || 'document.pdf'}">${p.name || 'document.pdf'}</span>
-                    <a href="${p.data}" target="_blank" download="${p.name || 'homework.pdf'}" class="text-[10px] font-bold text-rose-700 bg-white border border-rose-200 px-2 py-1 rounded-lg hover:bg-rose-50 shadow-xs">
-                      Open PDF ↗
-                    </a>
+                    <span class="text-[10px] font-bold text-slate-700 truncate max-w-[120px]" title="${safeName}">${safeName}</span>
+                    ${safeDownload ? `<a href="${escapeHtml(safeDownload)}" target="_blank" rel="noopener noreferrer" download="${safeName}" class="text-[10px] font-bold text-rose-700 bg-white border border-rose-200 px-2 py-1 rounded-lg hover:bg-rose-50 shadow-xs">Open PDF ↗</a>` : `<span class="text-[9px] text-slate-400">Text extracted</span>`}
                   </div>
                 `;
               }
@@ -2562,8 +2779,8 @@ Return strict raw JSON with:
                   <div class="rounded-xl border border-blue-200 p-3 bg-blue-50/40 flex flex-col items-center justify-between text-center h-36">
                     <span class="text-3xl mt-1">${p.isDocx ? '📝' : '📃'}</span>
                     <span class="text-[10px] font-black text-blue-700 uppercase">${p.isDocx ? 'Word DOCX' : 'Document'}</span>
-                    <span class="text-[10px] font-bold text-slate-700 truncate max-w-[120px]" title="${p.name || 'document.docx'}">${p.name || 'document.docx'}</span>
-                    ${p.data ? `<a href="${p.data}" download="${p.name || 'document.docx'}" class="text-[10px] font-bold text-blue-700 bg-white border border-blue-200 px-2 py-1 rounded-lg hover:bg-blue-50 shadow-xs">Download ↗</a>` : ''}
+                    <span class="text-[10px] font-bold text-slate-700 truncate max-w-[120px]" title="${safeName}">${safeName}</span>
+                    ${safeDownload ? `<a href="${escapeHtml(safeDownload)}" rel="noopener noreferrer" download="${safeName}" class="text-[10px] font-bold text-blue-700 bg-white border border-blue-200 px-2 py-1 rounded-lg hover:bg-blue-50 shadow-xs">Download ↗</a>` : `<span class="text-[9px] text-slate-400">Text extracted</span>`}
                   </div>
                 `;
               }
@@ -2572,17 +2789,15 @@ Return strict raw JSON with:
                   <div class="rounded-xl border border-amber-200 p-3 bg-amber-50/40 flex flex-col items-center justify-between text-center h-36">
                     <span class="text-3xl mt-1">🎥</span>
                     <span class="text-[10px] font-black text-amber-700 uppercase">Video Scan</span>
-                    <span class="text-[10px] font-bold text-slate-700 truncate max-w-[120px]" title="${p.name || 'video_scan.mp4'}">${p.name || 'video_scan.mp4'}</span>
-                    <a href="${p.data}" target="_blank" download="${p.name || 'video_scan.mp4'}" class="text-[10px] font-bold text-amber-700 bg-white border border-amber-200 px-2 py-1 rounded-lg hover:bg-amber-50 shadow-xs">
-                      View Video ↗
-                    </a>
+                    <span class="text-[10px] font-bold text-slate-700 truncate max-w-[120px]" title="${safeName}">${safeName}</span>
+                    ${safeDownload ? `<a href="${escapeHtml(safeDownload)}" target="_blank" rel="noopener noreferrer" download="${safeName}" class="text-[10px] font-bold text-amber-700 bg-white border border-amber-200 px-2 py-1 rounded-lg hover:bg-amber-50 shadow-xs">View Video ↗</a>` : `<span class="text-[9px] text-slate-400">Video processed</span>`}
                   </div>
                 `;
               }
               return `
                 <div class="rounded-xl border border-slate-200 overflow-hidden bg-slate-50 text-center">
-                  <img src="${p.data || src}" class="w-full h-28 object-contain bg-slate-900/5 cursor-pointer" onclick="window.open('${p.data || src}')" title="Click to view full size" />
-                  <div class="text-[10px] font-bold text-slate-600 py-1 bg-white border-t border-slate-100 truncate px-1">${p.name || `Page ${i + 1}`}</div>
+                  ${safeImg ? `<img src="${safeImg}" alt="${safeName}" class="w-full h-28 object-contain bg-slate-900/5 cursor-pointer" data-action="open-image-preview" data-page-index="${i}" title="Click to view full size" />` : `<div class="w-full h-28 flex items-center justify-center text-xs text-slate-400">Image unavailable</div>`}
+                  <div class="text-[10px] font-bold text-slate-600 py-1 bg-white border-t border-slate-100 truncate px-1">${safeName}</div>
                 </div>
               `;
             }).join('')}
@@ -2592,37 +2807,37 @@ Return strict raw JSON with:
         <div class="p-6 rounded-2xl bg-gradient-to-r ${student.theme.gradient} text-white shadow-lg relative overflow-hidden">
           <div class="relative z-10">
             <div class="text-xs uppercase tracking-widest font-black opacity-80 mb-1">Interactive Study Unit</div>
-            <h2 class="text-2xl sm:text-3xl font-black mb-2">${unit.title}</h2>
-            <p class="text-sm sm:text-base opacity-95 max-w-2xl">${guide.summary}</p>
+            <h2 class="text-2xl sm:text-3xl font-black mb-2">${escapeHtml(unit.title)}</h2>
+            <p class="text-sm sm:text-base opacity-95 max-w-2xl">${escapeHtml(guide.summary)}</p>
           </div>
           <div class="absolute -right-4 -bottom-4 text-8xl opacity-15 select-none pointer-events-none">
-            ${student.id === 'caleb' ? '⚽' : '🦸‍♂️'}
+            ${student.id === 'student_ms' ? '⚽' : '🦸‍♂️'}
           </div>
         </div>
 
         <!-- Navigation Tabs -->
         <div class="flex flex-wrap gap-2 p-1.5 bg-slate-100 rounded-2xl border border-slate-200">
-          <button id="tab-btn-lesson" onclick="window.DadApp.switchStudyTab('lesson')" class="study-tab-btn flex-1 min-w-[120px] py-2.5 px-4 rounded-xl text-xs sm:text-sm font-black transition-all flex items-center justify-center gap-2 bg-white text-slate-900 shadow-sm">
+          <button type="button" id="tab-btn-lesson" data-action="switch-study-tab" data-tab="lesson" class="study-tab-btn flex-1 min-w-[120px] py-2.5 px-4 rounded-xl text-xs sm:text-sm font-black transition-all flex items-center justify-center gap-2 bg-white text-slate-900 shadow-sm">
             <span>📖</span>
             <span>1. Kitchen Table Lesson</span>
           </button>
-          <button id="tab-btn-memory" onclick="window.DadApp.switchStudyTab('memory')" class="study-tab-btn flex-1 min-w-[120px] py-2.5 px-4 rounded-xl text-xs sm:text-sm font-black transition-all flex items-center justify-center gap-2 text-slate-600 hover:text-slate-900">
+          <button type="button" id="tab-btn-memory" data-action="switch-study-tab" data-tab="memory" class="study-tab-btn flex-1 min-w-[120px] py-2.5 px-4 rounded-xl text-xs sm:text-sm font-black transition-all flex items-center justify-center gap-2 text-slate-600 hover:text-slate-900">
             <span>🧠</span>
             <span>2. Memorization (${memorizationItems.length})</span>
           </button>
           ${diagramType ? `
-            <button id="tab-btn-diagram" onclick="window.DadApp.switchStudyTab('diagram')" class="study-tab-btn flex-1 min-w-[120px] py-2.5 px-4 rounded-xl text-xs sm:text-sm font-black transition-all flex items-center justify-center gap-2 text-slate-600 hover:text-slate-900 bg-emerald-50/50">
+            <button type="button" id="tab-btn-diagram" data-action="switch-study-tab" data-tab="diagram" class="study-tab-btn flex-1 min-w-[120px] py-2.5 px-4 rounded-xl text-xs sm:text-sm font-black transition-all flex items-center justify-center gap-2 text-slate-600 hover:text-slate-900 bg-emerald-50/50">
               <span>🔬</span>
               <span>3. Interactive Diagram Explorer</span>
             </button>
           ` : ''}
           ${isMath ? `
-            <button id="tab-btn-scratchpad" onclick="window.DadApp.switchStudyTab('scratchpad')" class="study-tab-btn flex-1 min-w-[120px] py-2.5 px-4 rounded-xl text-xs sm:text-sm font-black transition-all flex items-center justify-center gap-2 text-slate-600 hover:text-slate-900">
+            <button type="button" id="tab-btn-scratchpad" data-action="switch-study-tab" data-tab="scratchpad" class="study-tab-btn flex-1 min-w-[120px] py-2.5 px-4 rounded-xl text-xs sm:text-sm font-black transition-all flex items-center justify-center gap-2 text-slate-600 hover:text-slate-900">
               <span>✏️</span>
               <span>4. Math Scratchpad</span>
             </button>
           ` : ''}
-          <button onclick="window.DadApp.startQuiz('${unit.id}')" class="flex-1 min-w-[120px] py-2.5 px-4 rounded-xl text-xs sm:text-sm font-black transition-all flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white shadow-md active:scale-95">
+          <button type="button" data-action="start-quiz" data-unit-id="${escapeHtml(unit.id)}" class="flex-1 min-w-[120px] py-2.5 px-4 rounded-xl text-xs sm:text-sm font-black transition-all flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white shadow-md active:scale-95">
             <span>🎯</span>
             <span>Take Unit Quiz</span>
           </button>
@@ -2638,7 +2853,7 @@ Return strict raw JSON with:
               <div>
                 <h3 class="text-lg font-black text-slate-900">Dad's Kitchen Table Walkthrough</h3>
                 <p class="text-xs text-slate-500">
-                  ${student.id === 'caleb' 
+                  ${student.id === 'student_ms' 
                     ? 'Breaking this down like game film before the big kickoff.' 
                     : 'Pulling up a chair with silly cartoons and super-hero hints!'}
                 </p>
@@ -2653,7 +2868,7 @@ Return strict raw JSON with:
                     <span class="w-6 h-6 rounded-full bg-slate-800 text-white font-black text-xs flex items-center justify-center flex-shrink-0 mt-0.5">
                       ${idx + 1}
                     </span>
-                    <p class="text-sm text-slate-700 font-medium leading-relaxed">${rule}</p>
+                    <p class="text-sm text-slate-700 font-medium leading-relaxed">${escapeHtml(rule)}</p>
                   </div>
                 `).join('')}
               </div>
@@ -2662,10 +2877,10 @@ Return strict raw JSON with:
             <div class="p-4 rounded-xl bg-blue-50/70 border border-blue-200 space-y-2">
               <div class="flex items-center gap-2 text-xs font-black text-blue-900 uppercase tracking-wider">
                 <span>💡</span>
-                <span>Dad's Real-Life Example & Analogy</span>
+                <span>Dad's Real-Life Example &amp; Analogy</span>
               </div>
               <p class="text-sm text-blue-950 font-medium leading-relaxed">
-                ${guide.dadExample}
+                ${escapeHtml(guide.dadExample)}
               </p>
             </div>
 
@@ -2673,7 +2888,7 @@ Return strict raw JSON with:
               <div class="text-xs text-slate-500 italic">
                 "Understand the rules first, then crush the practice!" - Dad
               </div>
-              <button onclick="window.DadApp.switchStudyTab('memory')" class="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-bold shadow-md transition-all active:scale-95 flex items-center gap-2">
+              <button type="button" data-action="switch-study-tab" data-tab="memory" class="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-bold shadow-md transition-all active:scale-95 flex items-center gap-2">
                 <span>Next: Memorization Practice</span>
                 <span>→</span>
               </button>
@@ -2703,18 +2918,18 @@ Return strict raw JSON with:
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
               ${memorizationItems.map((item, idx) => `
                 <div class="memory-card relative cursor-pointer select-none h-44 rounded-2xl border-2 border-slate-200 bg-slate-50 hover:border-blue-400 hover:shadow-md transition-all p-5 flex flex-col justify-between"
-                     onclick="window.DadApp.toggleCardFlip(this)">
+                     data-action="toggle-card-flip">
                   <div class="card-front flex-1 flex flex-col justify-between">
                     <div class="flex items-center justify-between">
                       <span class="text-[10px] font-black uppercase tracking-wider text-slate-400">Card #${idx + 1}</span>
                       ${isSpelling ? `
-                        <button type="button" onclick="event.stopPropagation(); window.DadApp.speakWord('${item.term}')" class="p-1.5 rounded-lg bg-blue-100 hover:bg-blue-200 text-blue-700 transition-all text-xs" title="Listen to word">
+                        <button type="button" data-action="speak-word" data-word-index="${idx}" class="p-1.5 rounded-lg bg-blue-100 hover:bg-blue-200 text-blue-700 transition-all text-xs" title="Listen to word">
                           🔊 Read Aloud
                         </button>
                       ` : '<span class="text-xs text-slate-400">Tap to Flip ↻</span>'}
                     </div>
                     <div class="my-auto text-center">
-                      <div class="text-lg sm:text-xl font-black text-slate-900">${item.term}</div>
+                      <div class="text-lg sm:text-xl font-black text-slate-900">${escapeHtml(item.term)}</div>
                     </div>
                     <div class="text-[11px] text-center text-slate-400 italic">Click card to reveal definition/answer</div>
                   </div>
@@ -2725,7 +2940,7 @@ Return strict raw JSON with:
                       <span class="text-xs text-slate-400">Tap to Flip ↻</span>
                     </div>
                     <div class="my-auto text-center">
-                      <div class="text-sm sm:text-base font-bold text-slate-800 leading-snug">${item.definition}</div>
+                      <div class="text-sm sm:text-base font-bold text-slate-800 leading-snug">${escapeHtml(item.definition)}</div>
                     </div>
                     <div class="text-[11px] text-center text-emerald-600 font-bold">✓ Got it!</div>
                   </div>
@@ -2744,7 +2959,7 @@ Return strict raw JSON with:
                 </p>
                 <div class="flex flex-col sm:flex-row gap-2 max-w-lg">
                   <input id="spelling-test-input" type="text" placeholder="Type what you hear..." class="flex-1 px-4 py-2.5 rounded-xl border border-amber-300 text-sm focus:outline-none focus:ring-2 focus:ring-amber-500 font-bold uppercase tracking-wider" />
-                  <button onclick="window.DadApp.checkSpellingInput('${memorizationItems[0]?.term || ''}')" class="px-5 py-2.5 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-xl text-xs sm:text-sm transition-all active:scale-95">
+                  <button type="button" data-action="check-spelling" class="px-5 py-2.5 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-xl text-xs sm:text-sm transition-all active:scale-95">
                     Check Spelling
                   </button>
                 </div>
@@ -2754,7 +2969,7 @@ Return strict raw JSON with:
 
             <div class="pt-4 flex items-center justify-between border-t border-slate-100">
               <span class="text-xs text-slate-500">Feeling confident? Test what you learned!</span>
-              <button onclick="window.DadApp.startQuiz('${unit.id}')" class="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold shadow-md transition-all active:scale-95 flex items-center gap-2">
+              <button type="button" data-action="start-quiz" data-unit-id="${escapeHtml(unit.id)}" class="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold shadow-md transition-all active:scale-95 flex items-center gap-2">
                 <span>Ready for the Quiz!</span>
                 <span>🎯</span>
               </button>
@@ -2802,13 +3017,13 @@ Return strict raw JSON with:
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   ${(BIOLOGICAL_DIAGRAMS[diagramType]?.parts || []).map(p => `
                     <div class="p-3.5 rounded-xl border border-slate-200 bg-white hover:border-indigo-300 transition-all flex items-start gap-3 cursor-pointer"
-                         onclick="window.DadApp.selectDiagramPart('${diagramType}', '${p.id}')">
+                         data-action="select-diagram-part" data-diagram-type="${escapeHtml(diagramType)}" data-part-id="${escapeHtml(p.id)}">
                       <span class="w-7 h-7 rounded-lg bg-slate-900 text-white font-black text-xs flex items-center justify-center flex-shrink-0 mt-0.5">
-                        ${p.id}
+                        ${escapeHtml(p.id)}
                       </span>
                       <div class="space-y-0.5">
-                        <div class="font-bold text-slate-900 text-sm">${p.name}</div>
-                        <div class="text-xs text-slate-500">${p.role}</div>
+                        <div class="font-bold text-slate-900 text-sm">${escapeHtml(p.name)}</div>
+                        <div class="text-xs text-slate-500">${escapeHtml(p.role)}</div>
                       </div>
                     </div>
                   `).join('')}
@@ -2817,7 +3032,7 @@ Return strict raw JSON with:
 
               <div class="pt-4 flex items-center justify-between border-t border-slate-100">
                 <span class="text-xs text-slate-500">Know your diagram parts? Take the quiz!</span>
-                <button onclick="window.DadApp.startQuiz('${unit.id}')" class="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold shadow-md transition-all active:scale-95 flex items-center gap-2">
+                <button type="button" data-action="start-quiz" data-unit-id="${escapeHtml(unit.id)}" class="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold shadow-md transition-all active:scale-95 flex items-center gap-2">
                   <span>Take Diagram Quiz!</span>
                   <span>🎯</span>
                 </button>
@@ -2839,7 +3054,7 @@ Return strict raw JSON with:
                   <p class="text-xs text-slate-500">Show your math work step by step, carry digits, or sketch shapes!</p>
                 </div>
                 <div class="flex items-center gap-2">
-                  <button onclick="window.DadApp.clearScratchpad()" class="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-600 hover:bg-slate-100 text-xs font-bold transition-all">
+                  <button type="button" data-action="clear-scratchpad" class="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-600 hover:bg-slate-100 text-xs font-bold transition-all">
                     Clear Canvas
                   </button>
                 </div>
@@ -2870,7 +3085,9 @@ Return strict raw JSON with:
 
   class DadWorkApp {
     constructor() {
-      this.currentStudentId = localStorage.getItem(STORAGE_KEY_STUDENT) || 'christian';
+      this.migrateLegacyProfiles();
+      this.currentStudentId = normalizeStudentId(localStorage.getItem(STORAGE_KEY_STUDENT) || 'student_es');
+      localStorage.setItem(STORAGE_KEY_STUDENT, this.currentStudentId);
       this.currentView = 'dashboard';
       this.activeUnitId = null;
       this.activeQuizRunner = null;
@@ -2879,9 +3096,41 @@ Return strict raw JSON with:
       this.packetPages = [];
       this.units = this.loadUnits();
       this.scratchpadCtx = null;
+      this._delegatedBound = false;
 
       this.checkForSharedUrlUnit();
       this.init();
+    }
+
+    migrateLegacyProfiles() {
+      try {
+        const rawStudent = localStorage.getItem(STORAGE_KEY_STUDENT);
+        if (rawStudent === 'caleb' || rawStudent === 'christian') {
+          localStorage.setItem(STORAGE_KEY_STUDENT, normalizeStudentId(rawStudent));
+        }
+        const rawNames = localStorage.getItem(STORAGE_KEY_PROFILE_NAMES);
+        if (rawNames) {
+          const parsedNames = JSON.parse(rawNames);
+          if (parsedNames && typeof parsedNames === 'object') {
+            let namesChanged = false;
+            if (typeof parsedNames.caleb === 'string') {
+              parsedNames.student_ms = parsedNames.student_ms || parsedNames.caleb;
+              delete parsedNames.caleb;
+              namesChanged = true;
+            }
+            if (typeof parsedNames.christian === 'string') {
+              parsedNames.student_es = parsedNames.student_es || parsedNames.christian;
+              delete parsedNames.christian;
+              namesChanged = true;
+            }
+            if (namesChanged) {
+              localStorage.setItem(STORAGE_KEY_PROFILE_NAMES, JSON.stringify(parsedNames));
+            }
+          }
+        }
+      } catch (e) {
+        console.warn('Legacy profile migration notice:', sanitizeErrorMessage(e?.message));
+      }
     }
 
     loadUnits() {
@@ -2889,36 +3138,262 @@ Return strict raw JSON with:
         const saved = localStorage.getItem(STORAGE_KEY_UNITS);
         if (saved) {
           const parsed = JSON.parse(saved);
-          if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            let changed = false;
+            const migrated = parsed.map(u => {
+              const normStudent = normalizeStudentId(u?.studentId);
+              if (u?.studentId !== normStudent || /^unit_(caleb|christian)_/i.test(u?.id || '')) {
+                changed = true;
+              }
+              return sanitizeUnitObject(u, normStudent, false);
+            }).filter(Boolean);
+            if (migrated.length > 0) {
+              if (changed) {
+                try { localStorage.setItem(STORAGE_KEY_UNITS, JSON.stringify(migrated)); } catch (e) {}
+              }
+              return migrated;
+            }
+          }
         }
       } catch (e) {
-        console.warn('Error loading units, resetting defaults:', e);
+        console.warn('Error loading units, resetting defaults:', sanitizeErrorMessage(e?.message));
       }
-      localStorage.setItem(STORAGE_KEY_UNITS, JSON.stringify(INITIAL_UNITS));
+      try {
+        localStorage.setItem(STORAGE_KEY_UNITS, JSON.stringify(INITIAL_UNITS));
+      } catch (e) {}
       return [...INITIAL_UNITS];
     }
 
     saveUnits() {
-      localStorage.setItem(STORAGE_KEY_UNITS, JSON.stringify(this.units));
+      try {
+        localStorage.setItem(STORAGE_KEY_UNITS, JSON.stringify(this.units));
+      } catch (e) {
+        console.warn('Failed to save units to localStorage:', sanitizeErrorMessage(e?.message));
+        alert('Storage limit reached on this device. Consider removing older units or exporting a backup.');
+      }
     }
 
     getStudent() {
-      return STUDENTS[this.currentStudentId] || STUDENTS.christian;
+      return STUDENTS[this.currentStudentId] || STUDENTS.student_es;
     }
 
     getStudentUnits(studentId = null) {
-      const sId = studentId || this.currentStudentId;
+      const sId = normalizeStudentId(studentId || this.currentStudentId);
       return this.units.filter(u => u.studentId === sId);
     }
 
     getActiveUnit() {
-      return this.units.find(u => u.id === this.activeUnitId) || null;
+      return this.units.find(u => u.id === this.activeUnitId && u.studentId === this.currentStudentId) || null;
     }
 
     init() {
       window.DadApp = this;
+      this.bindDelegatedEvents();
       this.renderHeader();
       this.renderCurrentView();
+    }
+
+    bindDelegatedEvents() {
+      if (this._delegatedBound) return;
+      this._delegatedBound = true;
+
+      document.addEventListener('click', (e) => {
+        const target = e.target.closest('[data-action]');
+        if (!target) return;
+        const action = target.dataset.action;
+
+        switch (action) {
+          case 'reset-reload':
+            localStorage.clear();
+            location.reload();
+            break;
+          case 'navigate':
+            this.navigate(target.dataset.view || 'dashboard', target.dataset.unitId || null);
+            break;
+          case 'switch-student':
+            this.switchStudent(target.dataset.studentId);
+            if (target.dataset.reopenModal === 'topic-assistant') {
+              this.openTopicAssistantModal();
+            }
+            break;
+          case 'set-upload-target-student':
+            this.currentStudentId = normalizeStudentId(target.dataset.studentId);
+            try { localStorage.setItem(STORAGE_KEY_STUDENT, this.currentStudentId); } catch (err) {}
+            this.renderHeader();
+            this.renderCurrentView();
+            if (target.dataset.reopenModal === 'topic-assistant') {
+              this.openTopicAssistantModal();
+            }
+            break;
+          case 'open-study':
+            this.openStudyUnit(target.dataset.unitId);
+            break;
+          case 'start-quiz':
+            this.startQuiz(target.dataset.unitId);
+            break;
+          case 'view-progression':
+            this.viewUnitProgression(target.dataset.unitId);
+            break;
+          case 'copy-share-link':
+            this.copyUnitShareLink(target.dataset.unitId);
+            break;
+          case 'share-result-dad':
+            this.shareResultToDad(target.dataset.unitId, Number(target.dataset.attemptNumber || 1));
+            break;
+          case 'set-subject-filter':
+            this.setSubjectFilter(target.dataset.subject || 'ALL');
+            break;
+          case 'toggle-packet-viewer':
+            this.togglePacketViewer();
+            break;
+          case 'open-image-preview':
+            this.openImagePreviewModal(Number(target.dataset.pageIndex || 0));
+            break;
+          case 'switch-study-tab':
+            this.switchStudyTab(target.dataset.tab);
+            break;
+          case 'toggle-card-flip':
+            this.toggleCardFlip(target);
+            break;
+          case 'speak-word': {
+            e.stopPropagation();
+            let word = target.dataset.word || '';
+            if (!word && target.dataset.wordIndex !== undefined) {
+              const unit = this.getActiveUnit();
+              word = unit?.memorizationItems?.[Number(target.dataset.wordIndex)]?.term || '';
+            }
+            if (!word && target.dataset.quizWord !== undefined && this.activeQuizRunner) {
+              const q = this.activeQuizRunner.questions[this.activeQuizRunner.currentIndex];
+              word = q?.wordToSpell || '';
+            }
+            if (word) this.speakWord(word);
+            break;
+          }
+          case 'check-spelling': {
+            const unit = this.getActiveUnit();
+            const targetWord = unit?.memorizationItems?.[0]?.term || '';
+            this.checkSpellingInput(targetWord);
+            break;
+          }
+          case 'select-diagram-part':
+            this.selectDiagramPart(target.dataset.diagramType, target.dataset.partId);
+            break;
+          case 'clear-scratchpad':
+            this.clearScratchpad();
+            break;
+          case 'submit-quiz-answer':
+            this.submitQuizAnswer(Number(target.dataset.optionIndex));
+            break;
+          case 'submit-quiz-text':
+            this.submitQuizTextAnswer();
+            break;
+          case 'next-quiz-question':
+            this.nextQuizQuestion();
+            break;
+          case 'clear-packet-pages':
+            this.clearPacketPages();
+            break;
+          case 'remove-packet-page':
+            this.removePacketPage(Number(target.dataset.pageIndex));
+            break;
+          case 'start-packet-analysis':
+            this.startPacketAnalysis();
+            break;
+          case 'confirm-save-unit':
+            this.confirmAndSavePendingUnit();
+            break;
+          case 'test-api-key':
+            this.testApiKey();
+            break;
+          case 'open-api-key-modal':
+            this.openApiKeyModal();
+            break;
+          case 'save-modal-api-key':
+            this.saveModalApiKey();
+            break;
+          case 'save-quick-api-key':
+            this.saveQuickApiKeyAndRun();
+            break;
+          case 'open-topic-assistant':
+            this.openTopicAssistantModal();
+            break;
+          case 'generate-quick-topic':
+            this.generateFromQuickTopic();
+            break;
+          case 'build-topic-assistant':
+            this.buildFromTopicAssistant();
+            break;
+          case 'open-no-api-modal':
+            this.closeModal();
+            this.showNoApiKeyModal();
+            break;
+          case 'close-modal':
+            this.closeModal();
+            break;
+          case 'save-api-key':
+            this.saveApiKey();
+            break;
+          case 'clear-api-key':
+            this.clearApiKey();
+            if (target.dataset.closeModal === 'true') this.closeModal();
+            break;
+          case 'save-profile-names':
+            this.saveProfileNames();
+            break;
+          case 'export-data':
+            this.exportData();
+            break;
+          case 'reset-defaults':
+            this.resetDefaults();
+            break;
+        }
+      });
+
+      document.addEventListener('change', (e) => {
+        const target = e.target;
+        const action = target?.dataset?.changeAction;
+        if (!action) return;
+        switch (action) {
+          case 'packet-file-input': {
+            const wipe = target.dataset.wipe === 'true';
+            this.handlePacketFileInput(e, wipe);
+            break;
+          }
+          case 'pending-student':
+            if (window._pendingNewUnit) {
+              window._pendingNewUnit.studentId = normalizeStudentId(target.value);
+            }
+            break;
+          case 'pending-subject':
+            if (window._pendingNewUnit) {
+              window._pendingNewUnit.subject = target.value;
+            }
+            break;
+          case 'pending-title':
+            if (window._pendingNewUnit) {
+              window._pendingNewUnit.title = target.value;
+            }
+            break;
+        }
+      });
+
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && e.target?.id === 'quiz-text-answer-input') {
+          this.submitQuizTextAnswer();
+        }
+      });
+
+      document.addEventListener('dragover', (e) => {
+        if (e.target.closest('[data-drop-zone="packet"]')) {
+          e.preventDefault();
+        }
+      });
+
+      document.addEventListener('drop', (e) => {
+        if (e.target.closest('[data-drop-zone="packet"]')) {
+          this.handlePacketDrop(e);
+        }
+      });
     }
 
     checkForSharedUrlUnit() {
@@ -2928,16 +3403,22 @@ Return strict raw JSON with:
 
         const paramUnitId = urlParams.get('unit');
         const paramStudent = urlParams.get('student');
-        if (paramStudent && STUDENTS[paramStudent]) {
-          this.currentStudentId = paramStudent;
+        const hasExplicitStudent = !!paramStudent;
+        const normParamStudent = hasExplicitStudent ? normalizeStudentId(paramStudent) : null;
+        if (normParamStudent && STUDENTS[normParamStudent]) {
+          this.currentStudentId = normParamStudent;
         }
 
         if (paramUnitId) {
-          const found = this.units.find(u => u.id === paramUnitId);
-          if (found) {
+          const normParamUnitId = paramUnitId
+            .replace(/caleb/gi, 'ms')
+            .replace(/christian/gi, 'es');
+          const found = INITIAL_UNITS.find(u => u.id === normParamUnitId || u.id === paramUnitId);
+          if (found && (!hasExplicitStudent || found.studentId === normParamStudent)) {
             this.activeUnitId = found.id;
             this.currentStudentId = found.studentId;
             this.currentView = 'study';
+            history.replaceState(null, '', window.location.pathname);
             return;
           }
         }
@@ -2945,33 +3426,57 @@ Return strict raw JSON with:
         if (hash && hash.includes('unit_data=')) {
           const base64Str = hash.split('unit_data=')[1];
           const jsonStr = decodeURIComponent(escape(atob(base64Str)));
-          const sharedUnit = JSON.parse(jsonStr);
+          const rawShared = JSON.parse(jsonStr);
+          const sharedUnit = sanitizeUnitObject(rawShared, this.currentStudentId, true);
           if (sharedUnit && sharedUnit.id) {
+            sharedUnit.attempts = [];
             const exists = this.units.find(u => u.id === sharedUnit.id);
             if (!exists) {
               this.units.unshift(sharedUnit);
               this.saveUnits();
+            } else if (exists.studentId !== sharedUnit.studentId) {
+              const suffixedId = `${sharedUnit.id}_${sharedUnit.studentId}`;
+              sharedUnit.id = suffixedId;
+              if (!this.units.some(u => u.id === suffixedId)) {
+                this.units.unshift(sharedUnit);
+                this.saveUnits();
+              }
             }
             this.activeUnitId = sharedUnit.id;
-            this.currentStudentId = sharedUnit.studentId || 'christian';
+            this.currentStudentId = sharedUnit.studentId;
             this.currentView = 'study';
             history.replaceState(null, '', window.location.pathname);
           }
         }
       } catch (e) {
-        console.warn('Could not parse shared unit from URL:', e);
+        console.warn('Could not parse shared unit from URL:', sanitizeErrorMessage(e?.message));
       }
     }
 
     switchStudent(studentId) {
-      if (!STUDENTS[studentId]) return;
-      this.currentStudentId = studentId;
-      localStorage.setItem(STORAGE_KEY_STUDENT, studentId);
+      const norm = normalizeStudentId(studentId);
+      if (!STUDENTS[norm]) return;
+      if (this.activeQuizRunner) {
+        this.activeQuizRunner.stopTimer();
+        this.activeQuizRunner = null;
+      }
+      this.currentStudentId = norm;
+      this.activeUnitId = null;
+      this.packetPages = [];
+      window._pendingNewUnit = null;
+      if (['study', 'quiz', 'progression'].includes(this.currentView)) {
+        this.currentView = 'dashboard';
+      }
+      try { localStorage.setItem(STORAGE_KEY_STUDENT, norm); } catch (e) {}
       this.renderHeader();
       this.renderCurrentView();
     }
 
     navigate(viewName, unitId = null) {
+      if (this.activeQuizRunner && viewName !== 'quiz') {
+        this.activeQuizRunner.stopTimer();
+        this.activeQuizRunner = null;
+      }
       this.currentView = viewName;
       if (viewName === 'upload') {
         this.packetPages = [];
@@ -2990,12 +3495,12 @@ Return strict raw JSON with:
       if (!headerContainer) return;
 
       const student = this.getStudent();
-      const otherStudentId = student.id === 'caleb' ? 'christian' : 'caleb';
+      const otherStudentId = student.id === 'student_ms' ? 'student_es' : 'student_ms';
       const otherStudent = STUDENTS[otherStudentId];
 
       headerContainer.innerHTML = `
         <div class="max-w-6xl mx-auto px-4 py-3 flex flex-col sm:flex-row items-center justify-between gap-3">
-          <div class="flex items-center gap-3 cursor-pointer" onclick="window.DadApp.navigate('dashboard')">
+          <div class="flex items-center gap-3 cursor-pointer" data-action="navigate" data-view="dashboard">
             <div class="w-10 h-10 rounded-2xl bg-gradient-to-tr from-indigo-600 to-blue-500 text-white flex items-center justify-center font-black text-xl shadow-md">
               👨‍👦
             </div>
@@ -3004,23 +3509,23 @@ Return strict raw JSON with:
                 <span class="text-lg font-black tracking-tight text-slate-900">DadWork</span>
                 <span class="text-[10px] uppercase font-black px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700">Homework Coach</span>
               </div>
-              <div class="text-[11px] text-slate-500 font-medium">Multi-Page Packets, Diagrams & Dad Humor</div>
+              <div class="text-[11px] text-slate-500 font-medium">Multi-Page Packets, Diagrams &amp; Dad Humor</div>
             </div>
           </div>
 
           <div class="flex items-center gap-2">
-            <button onclick="window.DadApp.switchStudent('${otherStudentId}')" 
+            <button type="button" data-action="switch-student" data-student-id="${escapeHtml(otherStudentId)}"
                     class="flex items-center gap-2.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 shadow-sm transition-all text-xs font-bold text-slate-800"
-                    title="Switch to ${otherStudent.name}">
+                    title="Switch to ${escapeHtml(otherStudent.name)}">
               <span class="text-base">${student.theme.avatarEmoji}</span>
               <div class="text-left">
                 <div class="text-[10px] text-slate-400 font-semibold uppercase leading-tight">Current:</div>
-                <div class="text-xs font-black text-indigo-600">${student.name} (${student.gradeLevel})</div>
+                <div class="text-xs font-black text-indigo-600">${escapeHtml(student.name)} (${escapeHtml(student.gradeLevel)})</div>
               </div>
               <span class="text-slate-400 text-[10px]">⇄ Switch</span>
             </button>
 
-            <button onclick="window.DadApp.navigate('upload')" 
+            <button type="button" data-action="navigate" data-view="upload"
                     class="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-md transition-all active:scale-95 flex items-center gap-1.5">
               <span>📷</span>
               <span>Add Homework Packet</span>
@@ -3031,19 +3536,19 @@ Return strict raw JSON with:
         <div class="border-t border-slate-200/80 bg-white">
           <div class="max-w-6xl mx-auto px-4 flex items-center justify-between overflow-x-auto text-xs font-bold">
             <div class="flex items-center gap-1 py-1">
-              <button onclick="window.DadApp.navigate('dashboard')" class="nav-tab px-3 py-2 rounded-lg transition-all ${this.currentView === 'dashboard' ? 'text-indigo-600 bg-indigo-50 font-black' : 'text-slate-600 hover:text-slate-900'}">
+              <button type="button" data-action="navigate" data-view="dashboard" class="nav-tab px-3 py-2 rounded-lg transition-all ${this.currentView === 'dashboard' ? 'text-indigo-600 bg-indigo-50 font-black' : 'text-slate-600 hover:text-slate-900'}">
                 📊 Dashboard
               </button>
-              <button onclick="window.DadApp.navigate('units')" class="nav-tab px-3 py-2 rounded-lg transition-all ${this.currentView === 'units' || this.currentView === 'study' ? 'text-indigo-600 bg-indigo-50 font-black' : 'text-slate-600 hover:text-slate-900'}">
-                📚 ${student.name}'s Units
+              <button type="button" data-action="navigate" data-view="units" class="nav-tab px-3 py-2 rounded-lg transition-all ${this.currentView === 'units' || this.currentView === 'study' ? 'text-indigo-600 bg-indigo-50 font-black' : 'text-slate-600 hover:text-slate-900'}">
+                📚 ${escapeHtml(student.name)}'s Units
               </button>
-              <button onclick="window.DadApp.navigate('jokes')" class="nav-tab px-3 py-2 rounded-lg transition-all ${this.currentView === 'jokes' ? 'text-indigo-600 bg-indigo-50 font-black' : 'text-slate-600 hover:text-slate-900'}">
+              <button type="button" data-action="navigate" data-view="jokes" class="nav-tab px-3 py-2 rounded-lg transition-all ${this.currentView === 'jokes' ? 'text-indigo-600 bg-indigo-50 font-black' : 'text-slate-600 hover:text-slate-900'}">
                 😂 Dad Joke Locker
               </button>
             </div>
 
             <div class="flex items-center gap-1">
-              <button onclick="window.DadApp.navigate('settings')" class="px-2.5 py-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-50 transition-all flex items-center gap-1 text-[11px]">
+              <button type="button" data-action="navigate" data-view="settings" class="px-2.5 py-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-50 transition-all flex items-center gap-1 text-[11px]">
                 <span>⚙️</span>
                 <span>Settings</span>
               </button>
@@ -3116,7 +3621,7 @@ Return strict raw JSON with:
             <div class="relative z-10 max-w-2xl space-y-2">
               <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/20 backdrop-blur-md text-xs font-black uppercase tracking-wider">
                 <span>${student.theme.avatarEmoji}</span>
-                <span>${student.name} • ${student.theme.favoriteTag}</span>
+                <span>${escapeHtml(student.name)} • ${escapeHtml(student.theme.favoriteTag)}</span>
               </div>
               <h1 class="text-2xl sm:text-3xl font-black tracking-tight leading-tight">
                 ${randomWelcome}
@@ -3126,7 +3631,7 @@ Return strict raw JSON with:
               </p>
             </div>
             <div class="absolute -right-4 -bottom-6 text-9xl opacity-20 select-none pointer-events-none">
-              ${student.id === 'caleb' ? '⚽' : '🍌'}
+              ${student.id === 'student_ms' ? '⚽' : '🍌'}
             </div>
           </div>
 
@@ -3169,7 +3674,7 @@ Return strict raw JSON with:
                 </h2>
                 <p class="text-xs text-slate-500">Includes visual biology diagrams, math equations, and spelling units.</p>
               </div>
-              <button onclick="window.DadApp.navigate('upload')" class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs transition-all active:scale-95 flex items-center gap-1.5 self-start sm:self-auto">
+              <button type="button" data-action="navigate" data-view="upload" class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs transition-all active:scale-95 flex items-center gap-1.5 self-start sm:self-auto">
                 <span>+</span>
                 <span>Snap / Upload Multi-Page Packet</span>
               </button>
@@ -3182,6 +3687,7 @@ Return strict raw JSON with:
                 const first = atts[0];
                 const growth = latest && first ? (latest.percentage - first.percentage) : 0;
                 const pageCount = unit.sourcePages ? unit.sourcePages.length : (unit.sourcePhotoUrl ? 1 : 0);
+                const safeUnitId = escapeHtml(unit.id);
 
                 return `
                   <div class="p-5 rounded-2xl border border-slate-200 hover:border-indigo-400 hover:shadow-md transition-all bg-white flex flex-col justify-between space-y-4">
@@ -3189,28 +3695,28 @@ Return strict raw JSON with:
                       <div class="flex items-center justify-between mb-2">
                         <div class="flex items-center gap-1.5">
                           <span class="text-[10px] font-black uppercase tracking-wider px-2.5 py-1 rounded-full ${unit.subject === 'Math' ? 'bg-indigo-100 text-indigo-700' : unit.subject === 'Spelling' ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-800'}">
-                            ${unit.subject}
+                            ${escapeHtml(unit.subject)}
                           </span>
                           ${unit.diagramType ? `<span class="text-[10px] font-black uppercase bg-purple-100 text-purple-700 px-2 py-0.5 rounded-full">🔬 Diagram</span>` : ''}
                         </div>
                         <div class="flex items-center gap-2">
                           ${pageCount > 1 ? `<span class="text-[10px] font-bold bg-slate-100 text-slate-600 px-2 py-0.5 rounded-md">📄 ${pageCount} Pages</span>` : ''}
-                          <span class="text-xs text-slate-400 font-medium">${unit.dateAdded}</span>
+                          <span class="text-xs text-slate-400 font-medium">${escapeHtml(unit.dateAdded)}</span>
                         </div>
                       </div>
 
-                      <h3 class="font-extrabold text-slate-900 text-base leading-snug hover:text-indigo-600 cursor-pointer" onclick="window.DadApp.openStudyUnit('${unit.id}')">
-                        ${unit.title}
+                      <h3 class="font-extrabold text-slate-900 text-base leading-snug hover:text-indigo-600 cursor-pointer" data-action="open-study" data-unit-id="${safeUnitId}">
+                        ${escapeHtml(unit.title)}
                       </h3>
-                      <p class="text-xs text-slate-500 line-clamp-2 mt-1">${unit.studyGuide?.summary || unit.notes || 'Interactive homework unit.'}</p>
+                      <p class="text-xs text-slate-500 line-clamp-2 mt-1">${escapeHtml(unit.studyGuide?.summary || unit.notes || 'Interactive homework unit.')}</p>
                     </div>
 
                     <div class="pt-3 border-t border-slate-100 flex items-center justify-between">
                       <div>
                         ${latest ? `
                           <div class="flex items-center gap-2">
-                            <span class="text-sm font-black ${latest.percentage >= 80 ? 'text-emerald-600' : 'text-amber-600'}">${latest.percentage}%</span>
-                            <span class="text-xs text-slate-400">(${latest.score}/${latest.total})</span>
+                            <span class="text-sm font-black ${latest.percentage >= 80 ? 'text-emerald-600' : 'text-amber-600'}">${Number(latest.percentage)}%</span>
+                            <span class="text-xs text-slate-400">(${Number(latest.score)}/${Number(latest.total)})</span>
                             ${growth > 0 ? `<span class="text-[10px] font-black text-emerald-700 bg-emerald-100 px-1.5 py-0.5 rounded">▲ +${growth}%</span>` : ''}
                           </div>
                           <div class="text-[10px] text-slate-400 mt-0.5">${atts.length} attempt${atts.length > 1 ? 's' : ''} logged</div>
@@ -3220,15 +3726,15 @@ Return strict raw JSON with:
                       </div>
 
                       <div class="flex items-center gap-2">
-                        <button onclick="window.DadApp.copyUnitShareLink('${unit.id}')" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="Copy link to send to ${student.name}">
+                        <button type="button" data-action="copy-share-link" data-unit-id="${safeUnitId}" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="Copy link to send to ${escapeHtml(student.name)}">
                           📤 Send Link
                         </button>
                         ${atts.length > 0 ? `
-                          <button onclick="window.DadApp.viewUnitProgression('${unit.id}')" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="View progression curve">
+                          <button type="button" data-action="view-progression" data-unit-id="${safeUnitId}" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="View progression curve">
                             📈 Graph
                           </button>
                         ` : ''}
-                        <button onclick="window.DadApp.openStudyUnit('${unit.id}')" class="px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition-all">
+                        <button type="button" data-action="open-study" data-unit-id="${safeUnitId}" class="px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition-all">
                           Study →
                         </button>
                       </div>
@@ -3255,10 +3761,10 @@ Return strict raw JSON with:
         <div class="space-y-6 max-w-6xl mx-auto">
           <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div>
-              <h1 class="text-2xl font-black text-slate-900">${student.name}'s Homework Units</h1>
+              <h1 class="text-2xl font-black text-slate-900">${escapeHtml(student.name)}'s Homework Units</h1>
               <p class="text-xs text-slate-500">Captured study guides, memorization decks, and quizzes.</p>
             </div>
-            <button onclick="window.DadApp.navigate('upload')" class="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-md transition-all active:scale-95 flex items-center gap-2 self-start sm:self-auto">
+            <button type="button" data-action="navigate" data-view="upload" class="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-md transition-all active:scale-95 flex items-center gap-2 self-start sm:self-auto">
               <span>📷</span>
               <span>Snap / Upload Multi-Page Packet</span>
             </button>
@@ -3266,8 +3772,8 @@ Return strict raw JSON with:
 
           <div class="flex items-center gap-2 overflow-x-auto pb-1">
             ${subjects.map(s => `
-              <button onclick="window.DadApp.setSubjectFilter('${s}')" class="px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${this.selectedSubjectFilter === s ? 'bg-indigo-600 text-white shadow-sm' : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'}">
-                ${s}
+              <button type="button" data-action="set-subject-filter" data-subject="${escapeHtml(s)}" class="px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${this.selectedSubjectFilter === s ? 'bg-indigo-600 text-white shadow-sm' : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'}">
+                ${escapeHtml(s)}
               </button>
             `).join('')}
           </div>
@@ -3276,6 +3782,7 @@ Return strict raw JSON with:
             ${filtered.map(unit => {
               const atts = unit.attempts || [];
               const latest = atts[atts.length - 1];
+              const safeUnitId = escapeHtml(unit.id);
 
               return `
                 <div class="bg-white rounded-2xl p-5 border border-slate-200 hover:border-indigo-400 hover:shadow-md transition-all flex flex-col justify-between space-y-4">
@@ -3283,36 +3790,36 @@ Return strict raw JSON with:
                     <div class="flex items-center justify-between mb-2">
                       <div class="flex items-center gap-1.5">
                         <span class="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full ${unit.subject === 'Math' ? 'bg-indigo-100 text-indigo-700' : unit.subject === 'Spelling' ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-800'}">
-                          ${unit.subject}
+                          ${escapeHtml(unit.subject)}
                         </span>
                         ${unit.diagramType ? `<span class="text-[10px] font-black uppercase bg-purple-100 text-purple-700 px-2 py-0.5 rounded-full">🔬 Diagram</span>` : ''}
                       </div>
-                      <span class="text-[11px] text-slate-400 font-medium">${unit.dateAdded}</span>
+                      <span class="text-[11px] text-slate-400 font-medium">${escapeHtml(unit.dateAdded)}</span>
                     </div>
-                    <h3 class="font-extrabold text-slate-900 text-base leading-snug cursor-pointer hover:text-indigo-600" onclick="window.DadApp.openStudyUnit('${unit.id}')">
-                      ${unit.title}
+                    <h3 class="font-extrabold text-slate-900 text-base leading-snug cursor-pointer hover:text-indigo-600" data-action="open-study" data-unit-id="${safeUnitId}">
+                      ${escapeHtml(unit.title)}
                     </h3>
-                    <p class="text-xs text-slate-500 line-clamp-2 mt-1.5">${unit.studyGuide?.summary || unit.notes || 'Homework unit'}</p>
+                    <p class="text-xs text-slate-500 line-clamp-2 mt-1.5">${escapeHtml(unit.studyGuide?.summary || unit.notes || 'Homework unit')}</p>
                   </div>
 
                   <div class="pt-3 border-t border-slate-100 flex items-center justify-between">
                     <div class="text-xs">
                       ${latest ? `
-                        <span class="font-black ${latest.percentage >= 80 ? 'text-emerald-600' : 'text-amber-600'}">${latest.percentage}%</span>
+                        <span class="font-black ${latest.percentage >= 80 ? 'text-emerald-600' : 'text-amber-600'}">${Number(latest.percentage)}%</span>
                         <span class="text-slate-400 text-[11px]">(${atts.length} try)</span>
                       ` : '<span class="text-slate-400 italic">Not taken yet</span>'}
                     </div>
 
                     <div class="flex items-center gap-1.5">
-                      <button onclick="window.DadApp.copyUnitShareLink('${unit.id}')" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="Copy shareable link">
+                      <button type="button" data-action="copy-share-link" data-unit-id="${safeUnitId}" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="Copy shareable link">
                         📤
                       </button>
                       ${atts.length > 0 ? `
-                        <button onclick="window.DadApp.viewUnitProgression('${unit.id}')" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="View progression curve">
+                        <button type="button" data-action="view-progression" data-unit-id="${safeUnitId}" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="View progression curve">
                           📈
                         </button>
                       ` : ''}
-                      <button onclick="window.DadApp.openStudyUnit('${unit.id}')" class="px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition-all">
+                      <button type="button" data-action="open-study" data-unit-id="${safeUnitId}" class="px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition-all">
                         Open →
                       </button>
                     </div>
@@ -3349,7 +3856,7 @@ Return strict raw JSON with:
       if (!part) return;
 
       const student = this.getStudent();
-      const tip = student.id === 'caleb' ? part.calebDadTip : part.christianDadTip;
+      const tip = student.id === 'student_ms' ? part.calebDadTip : part.christianDadTip;
 
       const nameEl = document.getElementById('diagram-part-name');
       const roleEl = document.getElementById('diagram-part-role');
@@ -3556,15 +4063,15 @@ Return strict raw JSON with:
       main.innerHTML = `
         <div class="max-w-4xl mx-auto space-y-6">
           <div class="flex items-center justify-between">
-            <button onclick="window.DadApp.navigate('units')" class="inline-flex items-center gap-2 text-sm font-bold text-slate-600 hover:text-slate-900 bg-white px-3.5 py-2 rounded-xl border border-slate-200 shadow-sm transition-all active:scale-95">
+            <button type="button" data-action="navigate" data-view="units" class="inline-flex items-center gap-2 text-sm font-bold text-slate-600 hover:text-slate-900 bg-white px-3.5 py-2 rounded-xl border border-slate-200 shadow-sm transition-all active:scale-95">
               <span>←</span> Back to All Homework Units
             </button>
             <div class="flex items-center gap-2">
-              <button onclick="window.DadApp.copyUnitShareLink('${unit.id}')" class="px-3.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm">
+              <button type="button" data-action="copy-share-link" data-unit-id="${escapeHtml(unit.id)}" class="px-3.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm">
                 <span>📤</span>
-                <span>Send to ${student.name}</span>
+                <span>Send to ${escapeHtml(student.name)}</span>
               </button>
-              <button onclick="window.DadApp.openStudyUnit('${unit.id}')" class="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition-all shadow-sm">
+              <button type="button" data-action="open-study" data-unit-id="${escapeHtml(unit.id)}" class="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition-all shadow-sm">
                 Open Study Guide →
               </button>
             </div>
@@ -3604,10 +4111,10 @@ Return strict raw JSON with:
                 </div>
               </div>
               <div class="flex items-center gap-2 self-end sm:self-auto flex-shrink-0">
-                <button onclick="window.DadApp.testApiKey()" class="px-3 py-1.5 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-900 font-bold transition-all flex items-center gap-1">
+                <button type="button" data-action="test-api-key" class="px-3 py-1.5 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-900 font-bold transition-all flex items-center gap-1">
                   <span>⚡</span> Test AI Connection
                 </button>
-                <button onclick="window.DadApp.openApiKeyModal()" class="px-2.5 py-1.5 rounded-lg bg-white border border-emerald-200 hover:bg-emerald-100 text-emerald-800 font-bold transition-all">
+                <button type="button" data-action="open-api-key-modal" class="px-2.5 py-1.5 rounded-lg bg-white border border-emerald-200 hover:bg-emerald-100 text-emerald-800 font-bold transition-all">
                   ⚙️ Key
                 </button>
               </div>
@@ -3626,10 +4133,10 @@ Return strict raw JSON with:
                 </div>
               </div>
               <div class="flex flex-wrap items-center gap-2 pt-1">
-                <button onclick="window.DadApp.openApiKeyModal()" class="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold transition-all shadow-xs flex items-center gap-1.5">
+                <button type="button" data-action="open-api-key-modal" class="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold transition-all shadow-xs flex items-center gap-1.5">
                   <span>🔑</span> Enter Free Gemini Key
                 </button>
-                <button onclick="window.DadApp.openTopicAssistantModal()" class="px-3 py-1.5 rounded-xl bg-white border border-amber-300 hover:bg-amber-100 text-amber-900 font-bold transition-all flex items-center gap-1.5">
+                <button type="button" data-action="open-topic-assistant" class="px-3 py-1.5 rounded-xl bg-white border border-amber-300 hover:bg-amber-100 text-amber-900 font-bold transition-all flex items-center gap-1.5">
                   <span>📝</span> Quick Topic Assistant
                 </button>
                 <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer" class="text-[11px] text-amber-700 underline font-semibold hover:text-amber-900 ml-1">
@@ -3651,7 +4158,7 @@ Return strict raw JSON with:
               </div>
 
               ${pageCount > 0 ? `
-                <button onclick="window.DadApp.clearPacketPages()" class="text-xs font-bold text-rose-600 hover:text-rose-800 transition-all flex items-center gap-1">
+                <button type="button" data-action="clear-packet-pages" class="text-xs font-bold text-rose-600 hover:text-rose-800 transition-all flex items-center gap-1">
                   <span>🗑️</span>
                   <span>Clear All</span>
                 </button>
@@ -3660,40 +4167,43 @@ Return strict raw JSON with:
 
             ${pageCount > 0 ? `
               <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
-                ${this.packetPages.map((p, idx) => `
+                ${this.packetPages.map((p, idx) => {
+                  const safeName = escapeHtml(p.name || 'Item');
+                  const safeImg = sanitizeImageSrc(p.data || '');
+                  return `
                   <div class="relative group rounded-2xl border-2 border-indigo-200 bg-slate-50 overflow-hidden shadow-sm flex flex-col justify-between">
                     <div class="relative bg-slate-900/5 h-36 flex items-center justify-center overflow-hidden">
                       ${p.isVideo ? `
                         <div class="text-center p-3">
                           <span class="text-3xl">🎥</span>
-                          <div class="text-[10px] font-bold text-slate-600 mt-1 truncate max-w-[100px]">${p.name || 'Video Scan'}</div>
-                          <div class="text-[9px] text-slate-400 font-mono">${p.sizeFormatted || ''}</div>
+                          <div class="text-[10px] font-bold text-slate-600 mt-1 truncate max-w-[100px]">${safeName}</div>
+                          <div class="text-[9px] text-slate-400 font-mono">${escapeHtml(p.sizeFormatted || '')}</div>
                         </div>
                       ` : p.isPdf ? `
                         <div class="text-center p-3 flex flex-col items-center">
                           <span class="text-3xl">📄</span>
                           <span class="text-[10px] font-extrabold text-rose-600 bg-rose-50 px-2 py-0.5 rounded-full mt-1">PDF DOCUMENT</span>
-                          <div class="text-[10px] font-bold text-slate-700 mt-1 truncate max-w-[110px]" title="${p.name}">${p.name}</div>
-                          <div class="text-[9px] text-slate-400 font-mono">${p.sizeFormatted || ''}</div>
+                          <div class="text-[10px] font-bold text-slate-700 mt-1 truncate max-w-[110px]" title="${safeName}">${safeName}</div>
+                          <div class="text-[9px] text-slate-400 font-mono">${escapeHtml(p.sizeFormatted || '')}</div>
                         </div>
                       ` : p.isDocx || p.isDoc ? `
                         <div class="text-center p-3 flex flex-col items-center">
                           <span class="text-3xl">📝</span>
                           <span class="text-[10px] font-extrabold text-blue-600 bg-blue-50 px-2 py-0.5 rounded-full mt-1">WORD DOCX</span>
-                          <div class="text-[10px] font-bold text-slate-700 mt-1 truncate max-w-[110px]" title="${p.name}">${p.name}</div>
-                          <div class="text-[9px] text-slate-400 font-mono">${p.sizeFormatted || ''}</div>
+                          <div class="text-[10px] font-bold text-slate-700 mt-1 truncate max-w-[110px]" title="${safeName}">${safeName}</div>
+                          <div class="text-[9px] text-slate-400 font-mono">${escapeHtml(p.sizeFormatted || '')}</div>
                         </div>
                       ` : p.isTxt ? `
                         <div class="text-center p-3 flex flex-col items-center">
                           <span class="text-3xl">📃</span>
                           <span class="text-[10px] font-extrabold text-slate-600 bg-slate-100 px-2 py-0.5 rounded-full mt-1">TEXT FILE</span>
-                          <div class="text-[10px] font-bold text-slate-700 mt-1 truncate max-w-[110px]" title="${p.name}">${p.name}</div>
-                          <div class="text-[9px] text-slate-400 font-mono">${p.sizeFormatted || ''}</div>
+                          <div class="text-[10px] font-bold text-slate-700 mt-1 truncate max-w-[110px]" title="${safeName}">${safeName}</div>
+                          <div class="text-[9px] text-slate-400 font-mono">${escapeHtml(p.sizeFormatted || '')}</div>
                         </div>
                       ` : `
-                        <img src="${p.data}" class="w-full h-full object-cover" />
+                        ${safeImg ? `<img src="${safeImg}" alt="${safeName}" class="w-full h-full object-cover" />` : `<div class="text-xs text-slate-400">Image</div>`}
                       `}
-                      <button onclick="window.DadApp.removePacketPage(${idx})" class="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-rose-600 text-white font-black text-xs flex items-center justify-center shadow-md hover:bg-rose-700 transition-all" title="Remove this page">
+                      <button type="button" data-action="remove-packet-page" data-page-index="${idx}" class="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-rose-600 text-white font-black text-xs flex items-center justify-center shadow-md hover:bg-rose-700 transition-all" title="Remove this page">
                         ✕
                       </button>
                     </div>
@@ -3702,19 +4212,18 @@ Return strict raw JSON with:
                       <span class="text-[10px] text-slate-400 font-mono font-bold">${p.isPdf ? 'PDF' : p.isDocx ? 'DOCX' : p.isVideo ? 'VIDEO' : p.isTxt ? 'TXT' : 'IMAGE'}</span>
                     </div>
                   </div>
-                `).join('')}
+                `;
+                }).join('')}
 
                 <label class="cursor-pointer border-2 border-dashed border-indigo-300 hover:border-indigo-500 rounded-2xl p-4 flex flex-col items-center justify-center text-center gap-1 bg-indigo-50/20 hover:bg-indigo-50/50 transition-all h-44">
                   <span class="text-2xl text-indigo-600">+</span>
                   <span class="text-xs font-bold text-indigo-700">Add Next Page</span>
                   <span class="text-[10px] text-indigo-400">Appends to packet</span>
-                  <input type="file" accept="image/*,video/*,.pdf,.docx,.doc,.txt,.rtf,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword,text/*" multiple class="hidden" onchange="window.DadApp.handlePacketFileInput(event, false)" />
+                  <input type="file" accept="image/jpeg,image/png,image/webp,image/gif,image/bmp,video/*,.pdf,.docx,.txt,.rtf,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/*" multiple class="hidden" data-change-action="packet-file-input" data-wipe="false" />
                 </label>
               </div>
             ` : `
-              <div class="border-2 border-dashed border-slate-300 rounded-2xl p-6 text-center space-y-3"
-                   ondragover="event.preventDefault();"
-                   ondrop="window.DadApp.handlePacketDrop(event)">
+              <div class="border-2 border-dashed border-slate-300 rounded-2xl p-6 text-center space-y-3" data-drop-zone="packet">
                 <div class="text-4xl">📚</div>
                 <div class="text-sm font-bold text-slate-700">Add homework: Photos, Videos, PDFs, or Word Documents (.docx)</div>
                 <div class="text-xs text-slate-400">Snap pages with camera, choose from photo library, record a video scan, or upload PDF / DOCX study guides!</div>
@@ -3727,7 +4236,7 @@ Return strict raw JSON with:
                 <span><strong>Fresh Upload:</strong> Selecting any document or PDF automatically clears old files to analyze just your new upload.</span>
               </div>
               ${pageCount > 0 ? `
-                <button onclick="window.DadApp.clearPacketPages()" class="px-3 py-1 rounded-xl bg-white border border-blue-200 font-bold hover:bg-blue-100 text-blue-800 shadow-xs transition-all">
+                <button type="button" data-action="clear-packet-pages" class="px-3 py-1 rounded-xl bg-white border border-blue-200 font-bold hover:bg-blue-100 text-blue-800 shadow-xs transition-all">
                   Reset / Clear All ✕
                 </button>
               ` : ''}
@@ -3737,28 +4246,28 @@ Return strict raw JSON with:
               <label class="cursor-pointer px-4 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs sm:text-sm shadow-md transition-all active:scale-95 flex items-center gap-2">
                 <span>📸</span>
                 <span>${pageCount === 0 ? 'Snap Page 1' : 'Snap Next Page'}</span>
-                <input type="file" accept="image/*" capture="environment" class="hidden" onchange="window.DadApp.handlePacketFileInput(event, ${pageCount === 0 ? 'true' : 'false'})" />
+                <input type="file" accept="image/jpeg,image/png,image/webp" capture="environment" class="hidden" data-change-action="packet-file-input" data-wipe="${pageCount === 0 ? 'true' : 'false'}" />
               </label>
 
               <label class="cursor-pointer px-4 py-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs sm:text-sm border border-slate-200 transition-all active:scale-95 flex items-center gap-2">
                 <span>🖼️</span>
                 <span>Choose Photos</span>
-                <input type="file" accept="image/*" multiple class="hidden" onchange="window.DadApp.handlePacketFileInput(event, ${pageCount === 0 ? 'true' : 'false'})" />
+                <input type="file" accept="image/jpeg,image/png,image/webp,image/gif,image/bmp" multiple class="hidden" data-change-action="packet-file-input" data-wipe="${pageCount === 0 ? 'true' : 'false'}" />
               </label>
 
               <label class="cursor-pointer px-4 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs sm:text-sm shadow-md transition-all active:scale-95 flex items-center gap-2" title="Select files such as PDFs, Word DOCX, or text worksheets (starts fresh)">
                 <span>📁</span>
                 <span>Upload Files (PDF, Word DOCX)</span>
-                <input type="file" accept=".pdf,.docx,.doc,.txt,.rtf,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword,text/*" multiple class="hidden" onchange="window.DadApp.handlePacketFileInput(event, true)" />
+                <input type="file" accept=".pdf,.docx,.txt,.rtf,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/*" multiple class="hidden" data-change-action="packet-file-input" data-wipe="true" />
               </label>
 
               <label class="cursor-pointer px-4 py-3 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 font-bold text-xs sm:text-sm border border-amber-200 transition-all active:scale-95 flex items-center gap-2" title="Record or upload a quick video flipping through the pages">
                 <span>🎥</span>
                 <span>Record Video Scan</span>
-                <input type="file" accept="video/*" capture="environment" class="hidden" onchange="window.DadApp.handlePacketFileInput(event, ${pageCount === 0 ? 'true' : 'false'})" />
+                <input type="file" accept="video/*" capture="environment" class="hidden" data-change-action="packet-file-input" data-wipe="${pageCount === 0 ? 'true' : 'false'}" />
               </label>
 
-              <button type="button" onclick="window.DadApp.openTopicAssistantModal()" class="px-4 py-3 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-900 font-bold text-xs sm:text-sm border border-indigo-200 transition-all active:scale-95 flex items-center gap-2" title="Create a customized lesson & quiz for Christian or Caleb directly by subject & topic">
+              <button type="button" data-action="open-topic-assistant" class="px-4 py-3 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-900 font-bold text-xs sm:text-sm border border-indigo-200 transition-all active:scale-95 flex items-center gap-2" title="Create a customized lesson &amp; quiz directly by subject &amp; topic">
                 <span>📝</span>
                 <span>Topic Assistant (Quick Builder)</span>
               </button>
@@ -3769,17 +4278,17 @@ Return strict raw JSON with:
             <div class="flex items-center gap-3">
               <span class="text-xs font-bold text-slate-500 uppercase">Assigned To:</span>
               <div class="flex items-center gap-1.5">
-                <button onclick="window.DadApp.switchStudent('christian')" class="px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${this.currentStudentId === 'christian' ? 'bg-amber-500 text-white shadow-sm' : 'bg-slate-100 text-slate-600'}">
-                  Christian (Elementary) 🦸‍♂️
+                <button type="button" data-action="set-upload-target-student" data-student-id="student_es" class="px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${this.currentStudentId === 'student_es' ? 'bg-amber-500 text-white shadow-sm' : 'bg-slate-100 text-slate-600'}">
+                  ${escapeHtml(STUDENTS.student_es.name)} (Elementary) 🦸‍♂️
                 </button>
-                <button onclick="window.DadApp.switchStudent('caleb')" class="px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${this.currentStudentId === 'caleb' ? 'bg-blue-600 text-white shadow-sm' : 'bg-slate-100 text-slate-600'}">
-                  Caleb (Middle School) ⚡
+                <button type="button" data-action="set-upload-target-student" data-student-id="student_ms" class="px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${this.currentStudentId === 'student_ms' ? 'bg-blue-600 text-white shadow-sm' : 'bg-slate-100 text-slate-600'}">
+                  ${escapeHtml(STUDENTS.student_ms.name)} (Middle School) ⚡
                 </button>
               </div>
             </div>
 
             ${pageCount > 0 ? `
-              <button onclick="window.DadApp.startPacketAnalysis()" class="px-6 py-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm shadow-lg transition-all active:scale-95 flex items-center justify-center gap-2">
+              <button type="button" data-action="start-packet-analysis" class="px-6 py-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm shadow-lg transition-all active:scale-95 flex items-center justify-center gap-2">
                 <span>🚀 Analyze Whole Packet (${pageCount} Items) →</span>
               </button>
             ` : `
@@ -3857,13 +4366,15 @@ Return strict raw JSON with:
       for (const file of files) {
         const fileName = file.name || 'document';
         const lowerName = fileName.toLowerCase();
-        const isVideo = file.type.startsWith('video/') || /\.(mp4|webm|mov|m4v|avi|mkv)$/i.test(lowerName);
+        const isVideo = file.type.startsWith('video/') || /\.(mp4|webm|mov|m4v)$/i.test(lowerName);
         const isPdf = file.type === 'application/pdf' || lowerName.endsWith('.pdf');
         const isDocx = lowerName.endsWith('.docx') || file.type.includes('wordprocessingml');
-        const isDoc = lowerName.endsWith('.doc') || file.type.includes('msword');
+        const isDoc = false;
         const isTxt = file.type.startsWith('text/') || /\.(txt|md|csv|rtf|json)$/i.test(lowerName);
+        const isAllowedImage = (!file.type || /^image\/(jpeg|jpg|png|webp|bmp|gif)$/i.test(file.type)) && /\.(jpg|jpeg|png|webp|bmp|gif)$/i.test(lowerName);
 
         let dataUrl = '';
+        let transientData = '';
         let extractedText = '';
         let mimeType = file.type;
 
@@ -3879,42 +4390,51 @@ Return strict raw JSON with:
                 extractedText = await extractDocxTextFallback(buffer);
               }
             } catch (err) {
-              console.warn('Docx extraction error, trying fallback:', err);
+              console.warn('Docx extraction error, trying fallback:', sanitizeErrorMessage(err?.message));
               extractedText = await extractDocxTextFallback(buffer);
             }
           }
-          dataUrl = await readFileAsDataURL(file);
         } else if (isTxt) {
           mimeType = file.type || 'text/plain';
           extractedText = await readFileAsText(file);
-          dataUrl = await readFileAsDataURL(file);
         } else if (isPdf) {
           mimeType = 'application/pdf';
-          dataUrl = await readFileAsDataURL(file);
+          transientData = await readFileAsDataURL(file);
           try {
             const buffer = await readFileAsArrayBuffer(file);
             extractedText = await extractPdfText(buffer);
           } catch (err) {
-            console.warn('PDF extraction error:', err);
+            console.warn('PDF extraction error:', sanitizeErrorMessage(err?.message));
           }
-        } else if (file.type.startsWith('image/') || /\.(jpg|jpeg|png|webp|heic|bmp|gif)$/i.test(lowerName)) {
+        } else if (isAllowedImage) {
           mimeType = 'image/jpeg';
           try {
             dataUrl = await compressImageFile(file, 1400, 0.82);
           } catch (ie) {
-            dataUrl = await readFileAsDataURL(file);
+            alert(`Skipped "${fileName}": ${ie?.message || 'Image could not be safely processed.'}`);
+            continue;
           }
+        } else if (isVideo) {
+          mimeType = file.type || 'video/mp4';
+          transientData = await readFileAsDataURL(file);
         } else {
-          dataUrl = await readFileAsDataURL(file);
-          if (!mimeType) {
-            mimeType = isVideo ? 'video/mp4' : 'image/jpeg';
-          }
+          alert(`Unsupported file type "${fileName}". Please upload JPEG/PNG/WEBP images, PDF, DOCX, TXT, or MP4/WEBM video.`);
+          continue;
         }
+
+        const itemNum = this.packetPages.length + 1;
+        const opaqueName = isPdf ? `PDF Document ${itemNum}`
+          : isDocx ? `Word Document ${itemNum}`
+          : isVideo ? `Video Scan ${itemNum}`
+          : isTxt ? `Text File ${itemNum}`
+          : `Page ${itemNum}`;
+        const safePreview = extractedText ? sanitizePiiText(extractedText).slice(0, 180).trim() : '';
 
         this.packetPages.push({
           data: dataUrl,
+          transientData: transientData,
           mimeType: mimeType || (isPdf ? 'application/pdf' : isVideo ? 'video/mp4' : isDocx ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' : 'image/jpeg'),
-          name: fileName,
+          name: opaqueName,
           size: file.size,
           sizeFormatted: formatBytes(file.size),
           isVideo: isVideo,
@@ -3923,7 +4443,7 @@ Return strict raw JSON with:
           isDoc: isDoc || isDocx || isTxt,
           isTxt: isTxt,
           extractedText: extractedText,
-          textPreview: extractedText ? extractedText.slice(0, 180).trim() : ''
+          textPreview: safePreview
         });
       }
 
@@ -3972,7 +4492,7 @@ Return strict raw JSON with:
         }
       } catch (err) {
         if (spinner) spinner.classList.add('hidden');
-        console.error('Packet analysis error:', err);
+        console.error('Packet analysis error:', sanitizeErrorMessage(err?.message));
         if (err.message === 'NO_API_KEY') {
           this.showNoApiKeyModal();
         } else {
@@ -4029,15 +4549,18 @@ Return strict raw JSON with:
           <div class="p-3 bg-slate-50 rounded-2xl border border-slate-200">
             <div class="text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-2">Attached Materials (${this.packetPages.length})</div>
             <div class="flex items-center gap-2 overflow-x-auto pb-1">
-              ${this.packetPages.map((p, idx) => `
+              ${this.packetPages.map((p, idx) => {
+                const safeImg = sanitizeImageSrc(p.data || '');
+                return `
                 <div class="w-16 h-16 rounded-xl border border-slate-300 overflow-hidden flex-shrink-0 bg-white flex flex-col items-center justify-center p-1 text-center">
                   ${p.isVideo ? '<span class="text-xl">🎥</span><span class="text-[8px] font-bold text-amber-700">VIDEO</span>'
                     : p.isPdf ? '<span class="text-xl">📄</span><span class="text-[8px] font-bold text-rose-700">PDF</span>'
                     : p.isDocx || p.isDoc ? '<span class="text-xl">📝</span><span class="text-[8px] font-bold text-blue-700">DOCX</span>'
                     : p.isTxt ? '<span class="text-xl">📃</span><span class="text-[8px] font-bold text-slate-600">TXT</span>'
-                    : `<img src="${p.data}" class="w-full h-full object-cover" />`}
+                    : (safeImg ? `<img src="${safeImg}" alt="${escapeHtml(p.name || 'Page')}" class="w-full h-full object-cover" />` : '<span class="text-xs text-slate-400">IMG</span>')}
                 </div>
-              `).join('')}
+              `;
+              }).join('')}
             </div>
           </div>
 
@@ -4046,12 +4569,12 @@ Return strict raw JSON with:
               <label class="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">Assigned Student</label>
               <div class="flex items-center gap-3">
                 <label class="flex items-center gap-2 cursor-pointer p-3 rounded-xl border border-slate-200 bg-slate-50 has-[:checked]:border-indigo-600 has-[:checked]:bg-indigo-50/50">
-                  <input type="radio" name="confirm-student" value="christian" ${window._pendingNewUnit.studentId === 'christian' ? 'checked' : ''} onchange="window._pendingNewUnit.studentId = 'christian'" />
-                  <span class="text-sm font-bold">Christian (Elementary) 🦸‍♂️</span>
+                  <input type="radio" name="confirm-student" value="student_es" ${window._pendingNewUnit.studentId === 'student_es' ? 'checked' : ''} data-change-action="pending-student" />
+                  <span class="text-sm font-bold">${escapeHtml(STUDENTS.student_es.name)} (Elementary) 🦸‍♂️</span>
                 </label>
                 <label class="flex items-center gap-2 cursor-pointer p-3 rounded-xl border border-slate-200 bg-slate-50 has-[:checked]:border-indigo-600 has-[:checked]:bg-indigo-50/50">
-                  <input type="radio" name="confirm-student" value="caleb" ${window._pendingNewUnit.studentId === 'caleb' ? 'checked' : ''} onchange="window._pendingNewUnit.studentId = 'caleb'" />
-                  <span class="text-sm font-bold">Caleb (Middle School) ⚡</span>
+                  <input type="radio" name="confirm-student" value="student_ms" ${window._pendingNewUnit.studentId === 'student_ms' ? 'checked' : ''} data-change-action="pending-student" />
+                  <span class="text-sm font-bold">${escapeHtml(STUDENTS.student_ms.name)} (Middle School) ⚡</span>
                 </label>
               </div>
             </div>
@@ -4059,37 +4582,37 @@ Return strict raw JSON with:
             <div class="grid grid-cols-2 gap-3">
               <div>
                 <label class="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">Subject</label>
-                <input type="text" id="confirm-subject-input" value="${window._pendingNewUnit.subject}" 
+                <input type="text" id="confirm-subject-input" value="${escapeHtml(window._pendingNewUnit.subject)}" 
                        class="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500" 
-                       onchange="window._pendingNewUnit.subject = this.value" />
+                       data-change-action="pending-subject" />
               </div>
               <div>
                 <label class="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">Unit Title</label>
-                <input type="text" id="confirm-title-input" value="${window._pendingNewUnit.title}" 
+                <input type="text" id="confirm-title-input" value="${escapeHtml(window._pendingNewUnit.title)}" 
                        class="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500" 
-                       onchange="window._pendingNewUnit.title = this.value" />
+                       data-change-action="pending-title" />
               </div>
             </div>
 
             ${window._pendingNewUnit.diagramType ? `
               <div class="p-3 rounded-xl bg-purple-50 border border-purple-200 text-xs text-purple-900 font-bold flex items-center gap-2">
                 <span>🔬</span>
-                <span>Detected Biological Diagram: [${window._pendingNewUnit.diagramType.toUpperCase()}] with visual labeling quiz questions enabled!</span>
+                <span>Detected Biological Diagram: [${escapeHtml(String(window._pendingNewUnit.diagramType).toUpperCase())}] with visual labeling quiz questions enabled!</span>
               </div>
             ` : ''}
 
             <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 space-y-1">
-              <div><strong>Summary:</strong> ${window._pendingNewUnit.studyGuide?.summary}</div>
-              <div class="text-slate-500">✨ Generated: ${window._pendingNewUnit.memorizationItems.length} memorization cards & ${window._pendingNewUnit.quizQuestions.length} quiz questions covering the full packet.</div>
+              <div><strong>Summary:</strong> ${escapeHtml(window._pendingNewUnit.studyGuide?.summary || '')}</div>
+              <div class="text-slate-500">✨ Generated: ${window._pendingNewUnit.memorizationItems.length} memorization cards &amp; ${window._pendingNewUnit.quizQuestions.length} quiz questions covering the full packet.</div>
             </div>
           </div>
 
           <div class="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
-            <button onclick="window.DadApp.navigate('upload')" class="px-4 py-2.5 rounded-xl text-xs font-bold text-slate-500 hover:text-slate-800 transition-all">
+            <button type="button" data-action="navigate" data-view="upload" class="px-4 py-2.5 rounded-xl text-xs font-bold text-slate-500 hover:text-slate-800 transition-all">
               Cancel
             </button>
-            <button onclick="window.DadApp.confirmAndSavePendingUnit()" class="px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold shadow-md transition-all active:scale-95 flex items-center gap-2">
-              <span>✓ Confirm & Start Studying</span>
+            <button type="button" data-action="confirm-save-unit" class="px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold shadow-md transition-all active:scale-95 flex items-center gap-2">
+              <span>✓ Confirm &amp; Start Studying</span>
             </button>
           </div>
         </div>
@@ -4098,7 +4621,10 @@ Return strict raw JSON with:
 
     confirmAndSavePendingUnit() {
       if (!window._pendingNewUnit) return;
-      const unit = window._pendingNewUnit;
+      const unit = sanitizeUnitObject(window._pendingNewUnit, this.currentStudentId, false);
+      window._pendingNewUnit = null;
+      if (!unit) return;
+
       this.units.unshift(unit);
       this.saveUnits();
 
@@ -4112,7 +4638,7 @@ Return strict raw JSON with:
     }
 
     copyUnitShareLink(unitId) {
-      const unit = this.units.find(u => u.id === unitId);
+      const unit = this.units.find(u => u.id === unitId && u.studentId === this.currentStudentId);
       if (!unit) return;
 
       const student = STUDENTS[unit.studentId] || this.getStudent();
@@ -4120,9 +4646,11 @@ Return strict raw JSON with:
 
       const isInitial = INITIAL_UNITS.some(u => u.id === unit.id);
       if (isInitial) {
-        shareUrl = `${window.location.origin}${window.location.pathname}?unit=${unit.id}&student=${unit.studentId}`;
+        shareUrl = `${window.location.origin}${window.location.pathname}?unit=${encodeURIComponent(unit.id)}`;
       } else {
-        const unitCopy = { ...unit };
+        const unitCopy = sanitizeUnitObject(unit, unit.studentId, true);
+        if (!unitCopy) return;
+        delete unitCopy.attempts;
         delete unitCopy.sourcePages;
         delete unitCopy.sourcePhotoUrl;
         const jsonStr = JSON.stringify(unitCopy);
@@ -4132,7 +4660,7 @@ Return strict raw JSON with:
 
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(shareUrl).then(() => {
-          alert(`Link copied to clipboard for ${student.name}!\n\nSend this link to ${student.name}'s iPad, phone, or laptop.`);
+          alert(`Link copied to clipboard for ${student.name}!\n\nSend this link to their iPad, phone, or laptop.`);
         }).catch(() => {
           prompt(`Copy this link to send to ${student.name}:`, shareUrl);
         });
@@ -4142,7 +4670,7 @@ Return strict raw JSON with:
     }
 
     shareResultToDad(unitId, attemptNumber) {
-      const unit = this.units.find(u => u.id === unitId);
+      const unit = this.units.find(u => u.id === unitId && u.studentId === this.currentStudentId);
       if (!unit) return;
       const att = unit.attempts?.[attemptNumber - 1] || unit.attempts?.[unit.attempts.length - 1];
       if (!att) return;
@@ -4161,6 +4689,26 @@ Return strict raw JSON with:
       }
     }
 
+    openImagePreviewModal(pageIndex) {
+      const unit = this.getActiveUnit();
+      if (!unit) return;
+      const packetPages = unit.sourcePages || (unit.sourcePhotoUrl ? [unit.sourcePhotoUrl] : []);
+      const raw = packetPages[pageIndex];
+      const rawSrc = typeof raw === 'string' ? raw : (raw?.data || '');
+      const safeSrc = sanitizeImageSrc(rawSrc);
+      const title = typeof raw === 'object' && raw?.name ? raw.name : `Page ${pageIndex + 1}`;
+      if (!safeSrc) return;
+
+      this.openModal(`
+        <div class="space-y-3 text-center">
+          <h3 class="text-sm font-black text-slate-900">${escapeHtml(title)}</h3>
+          <div class="rounded-2xl overflow-hidden border border-slate-200 bg-slate-50">
+            <img src="${safeSrc}" alt="${escapeHtml(title)}" class="w-full max-h-[65vh] object-contain mx-auto" />
+          </div>
+        </div>
+      `);
+    }
+
     renderDadJokeLocker() {
       const student = this.getStudent();
       const jokes = student.dadJokes;
@@ -4171,10 +4719,10 @@ Return strict raw JSON with:
             <div>
               <h1 class="text-2xl font-black text-slate-900 flex items-center gap-2">
                 <span>😂</span>
-                <span>${student.name}'s Dad Joke Locker</span>
+                <span>${escapeHtml(student.name)}'s Dad Joke Locker</span>
               </h1>
               <p class="text-xs text-slate-500">
-                Corny dad jokes, puns, and goofy lines unlocked every time ${student.name} scores 80%+ on a quiz!
+                Corny dad jokes, puns, and goofy lines unlocked every time ${escapeHtml(student.name)} scores 80%+ on a quiz!
               </p>
             </div>
           </div>
@@ -4211,13 +4759,16 @@ Return strict raw JSON with:
     }
 
     renderSettingsView() {
-      const currentKey = getGeminiApiKey();
+      const hasKey = !!getGeminiApiKey();
+      const esName = getProfileDisplayName('student_es');
+      const msName = getProfileDisplayName('student_ms');
+      const activeStudent = this.getStudent();
 
       return `
         <div class="max-w-xl mx-auto space-y-6">
           <div class="space-y-1">
-            <h1 class="text-2xl font-black text-slate-900">DadWork Settings & AI Setup</h1>
-            <p class="text-xs text-slate-500">Configure your Google Gemini API key or manage stored homework units.</p>
+            <h1 class="text-2xl font-black text-slate-900">DadWork Settings &amp; AI Setup</h1>
+            <p class="text-xs text-slate-500">Configure your Google Gemini API key, local profile nicknames, or stored homework units.</p>
           </div>
 
           <div class="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm space-y-4">
@@ -4225,12 +4776,18 @@ Return strict raw JSON with:
               <span class="text-2xl">🤖</span>
               <div>
                 <h3 class="font-bold text-slate-900 text-sm">Google Gemini Vision API Key</h3>
-                <p class="text-xs text-slate-500">Optional. Enter your key for custom multi-page photo & video analysis.</p>
+                <p class="text-xs text-slate-500">Optional. Enter your key for custom multi-page photo &amp; video analysis.</p>
               </div>
             </div>
 
+            ${hasKey ? `
+              <div class="px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-800">
+                ✓ A Gemini API key is currently saved on this device. Paste a new key below to replace it.
+              </div>
+            ` : ''}
+
             <div class="space-y-2">
-              <input type="password" id="gemini-key-input" value="${currentKey}" placeholder="AIzaSy..." 
+              <input type="password" id="gemini-key-input" value="" placeholder="${hasKey ? 'Key saved on this device (paste new key to replace)' : 'AIzaSy...'}" 
                      class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500" />
               <div class="text-[11px] text-slate-400">
                 Stored strictly on your device in browser localStorage.
@@ -4238,11 +4795,11 @@ Return strict raw JSON with:
             </div>
 
             <div class="flex items-center gap-2 pt-1">
-              <button onclick="window.DadApp.saveApiKey()" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-md transition-all active:scale-95">
+              <button type="button" data-action="save-api-key" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-md transition-all active:scale-95">
                 Save API Key
               </button>
-              ${currentKey ? `
-                <button onclick="window.DadApp.clearApiKey()" class="px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs transition-all">
+              ${hasKey ? `
+                <button type="button" data-action="clear-api-key" class="px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs transition-all">
                   Remove Key
                 </button>
               ` : ''}
@@ -4251,18 +4808,45 @@ Return strict raw JSON with:
 
           <div class="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm space-y-4">
             <div class="flex items-center gap-3">
+              <span class="text-2xl">👨‍👦</span>
+              <div>
+                <h3 class="font-bold text-slate-900 text-sm">Local Student Display Nicknames</h3>
+                <p class="text-xs text-slate-500">Stored strictly on this device; never sent to AI or embedded in share links.</p>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1">Elementary Profile Name</label>
+                <input type="text" id="profile-name-es" maxlength="24" value="${escapeHtml(esName)}" placeholder="Elementary Student"
+                       class="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              </div>
+              <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1">Middle School Profile Name</label>
+                <input type="text" id="profile-name-ms" maxlength="24" value="${escapeHtml(msName)}" placeholder="Middle School Student"
+                       class="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              </div>
+            </div>
+
+            <button type="button" data-action="save-profile-names" class="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs shadow-sm transition-all">
+              Save Display Names
+            </button>
+          </div>
+
+          <div class="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm space-y-4">
+            <div class="flex items-center gap-3">
               <span class="text-2xl">💾</span>
               <div>
-                <h3 class="font-bold text-slate-900 text-sm">Homework Units & Quiz History</h3>
-                <p class="text-xs text-slate-500">Export or backup your boys' progress and score history.</p>
+                <h3 class="font-bold text-slate-900 text-sm">Homework Units &amp; Quiz History (${escapeHtml(activeStudent.name)})</h3>
+                <p class="text-xs text-slate-500">Export or backup the active student profile's units and score history (excludes API keys &amp; raw media).</p>
               </div>
             </div>
 
             <div class="flex items-center gap-3 pt-1">
-              <button onclick="window.DadApp.exportData()" class="px-4 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 font-bold text-xs transition-all">
-                Export All Units (JSON)
+              <button type="button" data-action="export-data" class="px-4 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 font-bold text-xs transition-all">
+                Export Active Profile (JSON)
               </button>
-              <button onclick="window.DadApp.resetDefaults()" class="px-4 py-2 rounded-xl text-rose-600 hover:bg-rose-50 font-bold text-xs transition-all">
+              <button type="button" data-action="reset-defaults" class="px-4 py-2 rounded-xl text-rose-600 hover:bg-rose-50 font-bold text-xs transition-all">
                 Reset to Sample Data
               </button>
             </div>
@@ -4289,7 +4873,7 @@ Return strict raw JSON with:
       modal.className = "fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm overflow-y-auto animate-fade-in";
       modal.innerHTML = `
         <div class="relative w-full max-w-lg bg-white rounded-3xl shadow-2xl border border-slate-200 overflow-hidden my-6 max-h-[90vh] flex flex-col">
-          <button onclick="window.DadApp.closeModal()" class="absolute top-4 right-4 z-10 w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-500 hover:text-slate-900 flex items-center justify-center font-bold text-sm transition-all" title="Close">
+          <button type="button" data-action="close-modal" class="absolute top-4 right-4 z-10 w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-500 hover:text-slate-900 flex items-center justify-center font-bold text-sm transition-all" title="Close">
             ✕
           </button>
           <div class="p-6 sm:p-8 overflow-y-auto space-y-5">
@@ -4310,20 +4894,20 @@ Return strict raw JSON with:
     }
 
     openApiKeyModal(customNotice = '') {
-      const currentKey = getGeminiApiKey();
+      const hasKey = !!getGeminiApiKey();
       this.openModal(`
         <div class="space-y-4 text-left">
           <div class="flex items-center gap-3">
             <span class="text-3xl">🔑</span>
             <div>
               <h2 class="text-lg font-black text-slate-900">Google Gemini Vision API Key</h2>
-              <p class="text-xs text-slate-500">Enable AI vision to read homework handwriting & photos.</p>
+              <p class="text-xs text-slate-500">Enable AI vision to read homework handwriting &amp; photos.</p>
             </div>
           </div>
 
           ${customNotice ? `
             <div class="p-3 bg-amber-50 rounded-xl border border-amber-200 text-xs text-amber-900 font-semibold">
-              ${customNotice}
+              ${escapeHtml(customNotice)}
             </div>
           ` : ''}
 
@@ -4337,19 +4921,19 @@ Return strict raw JSON with:
 
           <div class="space-y-2">
             <label class="text-xs font-bold text-slate-700">Paste Gemini API Key:</label>
-            <input type="password" id="modal-gemini-key-input" value="${currentKey}" placeholder="AIzaSy..." 
+            <input type="password" id="modal-gemini-key-input" value="" placeholder="${hasKey ? 'Key saved on this device (paste new key to replace)' : 'AIzaSy...'}" 
                    class="w-full px-4 py-3 rounded-xl border border-slate-200 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500" />
             <div id="modal-key-status-msg" class="text-xs font-bold hidden"></div>
           </div>
 
           <div class="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
-            ${currentKey ? `
-              <button type="button" onclick="window.DadApp.clearApiKey(); window.DadApp.closeModal();" class="px-3.5 py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs transition-all">
+            ${hasKey ? `
+              <button type="button" data-action="clear-api-key" data-close-modal="true" class="px-3.5 py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs transition-all">
                 Remove Key
               </button>
             ` : ''}
-            <button type="button" onclick="window.DadApp.saveModalApiKey()" class="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-md transition-all active:scale-95 flex items-center gap-1.5">
-              <span>⚡ Save & Test Key</span>
+            <button type="button" data-action="save-modal-api-key" class="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-md transition-all active:scale-95 flex items-center gap-1.5">
+              <span>⚡ Save &amp; Test Key</span>
             </button>
           </div>
         </div>
@@ -4405,7 +4989,7 @@ Return strict raw JSON with:
           <div class="flex items-center gap-3">
             <span class="text-3xl">📸</span>
             <div>
-              <h2 class="text-lg font-black text-slate-900">${pageCount} Photo${pageCount > 1 ? 's' : ''} Ready for ${student.name}!</h2>
+              <h2 class="text-lg font-black text-slate-900">${pageCount} Photo${pageCount > 1 ? 's' : ''} Ready for ${escapeHtml(student.name)}!</h2>
               <p class="text-xs text-slate-500">Choose how DadWork should build this homework module.</p>
             </div>
           </div>
@@ -4420,8 +5004,8 @@ Return strict raw JSON with:
             <div class="flex items-center gap-2 pt-1">
               <input type="password" id="prompt-quick-api-key" placeholder="Paste free API key (AIzaSy...)" 
                      class="flex-1 px-3 py-2 rounded-xl border border-indigo-200 text-xs font-mono bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500" />
-              <button onclick="window.DadApp.saveQuickApiKeyAndRun()" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-sm transition-all active:scale-95 flex-shrink-0">
-                Save & Run 🚀
+              <button type="button" data-action="save-quick-api-key" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-sm transition-all active:scale-95 flex-shrink-0">
+                Save &amp; Run 🚀
               </button>
             </div>
             <div class="pt-0.5">
@@ -4442,7 +5026,7 @@ Return strict raw JSON with:
               <span>Option B: Topic Assistant (No Key Needed)</span>
             </div>
             <p class="text-[11px] text-amber-800 leading-relaxed">
-              Tell DadWork what this packet is about (e.g. Science, Long Division, Animal Habitats). DadWork will craft a complete tailored study guide and quiz for ${student.name} with Dad humor, keeping your photos attached!
+              Tell DadWork what this packet is about (e.g. Science, Long Division, Animal Habitats). DadWork will craft a complete tailored study guide and quiz for ${escapeHtml(student.name)} with Dad humor, keeping your photos attached!
             </p>
 
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
@@ -4452,7 +5036,7 @@ Return strict raw JSON with:
                   <option value="Science" selected>Science / Biology</option>
                   <option value="Math">Math</option>
                   <option value="Social Studies">Social Studies / Geography</option>
-                  <option value="Spelling">Spelling & Vocabulary</option>
+                  <option value="Spelling">Spelling &amp; Vocabulary</option>
                   <option value="Reading">Reading Comprehension</option>
                 </select>
               </div>
@@ -4465,12 +5049,12 @@ Return strict raw JSON with:
 
             <div>
               <label class="block text-[11px] font-bold text-amber-900 mb-1">Optional notes or questions from worksheet:</label>
-              <textarea id="quick-topic-notes" rows="2" placeholder="e.g. Christian has to identify head, thorax, abdomen..." 
+              <textarea id="quick-topic-notes" rows="2" placeholder="e.g. Identify insect head, thorax, abdomen..." 
                         class="w-full px-3 py-2 rounded-xl border border-amber-200 bg-white text-xs text-slate-800 focus:outline-none"></textarea>
             </div>
 
-            <button onclick="window.DadApp.generateFromQuickTopic()" class="w-full py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-extrabold text-xs shadow-md transition-all active:scale-95 flex items-center justify-center gap-1.5">
-              <span>⚡ Generate Study Unit for ${student.name}</span>
+            <button type="button" data-action="generate-quick-topic" class="w-full py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-extrabold text-xs shadow-md transition-all active:scale-95 flex items-center justify-center gap-1.5">
+              <span>⚡ Generate Study Unit for ${escapeHtml(student.name)}</span>
             </button>
           </div>
         </div>
@@ -4523,7 +5107,7 @@ Return strict raw JSON with:
             <span class="text-3xl">📝</span>
             <div>
               <h2 class="text-lg font-black text-slate-900">Topic Assistant: Instant Study Unit Builder</h2>
-              <p class="text-xs text-slate-500">Build a tailored study guide & quiz for ${student.name} on any subject.</p>
+              <p class="text-xs text-slate-500">Build a tailored study guide &amp; quiz for ${escapeHtml(student.name)} on any subject.</p>
             </div>
           </div>
 
@@ -4531,13 +5115,13 @@ Return strict raw JSON with:
             <div>
               <label class="block text-xs font-bold text-slate-700 mb-1">Student:</label>
               <div class="flex gap-2">
-                <button type="button" onclick="window.DadApp.switchStudent('christian'); window.DadApp.openTopicAssistantModal();" 
-                        class="flex-1 py-2 px-3 rounded-xl border text-xs font-bold transition-all ${this.currentStudentId === 'christian' ? 'bg-amber-500 border-amber-600 text-white shadow-xs' : 'bg-slate-50 border-slate-200 text-slate-700'}">
-                  Christian (Elementary) 🦸‍♂️
+                <button type="button" data-action="set-upload-target-student" data-student-id="student_es" data-reopen-modal="topic-assistant"
+                        class="flex-1 py-2 px-3 rounded-xl border text-xs font-bold transition-all ${this.currentStudentId === 'student_es' ? 'bg-amber-500 border-amber-600 text-white shadow-xs' : 'bg-slate-50 border-slate-200 text-slate-700'}">
+                  ${escapeHtml(STUDENTS.student_es.name)} (Elementary) 🦸‍♂️
                 </button>
-                <button type="button" onclick="window.DadApp.switchStudent('caleb'); window.DadApp.openTopicAssistantModal();" 
-                        class="flex-1 py-2 px-3 rounded-xl border text-xs font-bold transition-all ${this.currentStudentId === 'caleb' ? 'bg-blue-600 border-blue-700 text-white shadow-xs' : 'bg-slate-50 border-slate-200 text-slate-700'}">
-                  Caleb (Middle School) ⚡
+                <button type="button" data-action="set-upload-target-student" data-student-id="student_ms" data-reopen-modal="topic-assistant"
+                        class="flex-1 py-2 px-3 rounded-xl border text-xs font-bold transition-all ${this.currentStudentId === 'student_ms' ? 'bg-blue-600 border-blue-700 text-white shadow-xs' : 'bg-slate-50 border-slate-200 text-slate-700'}">
+                  ${escapeHtml(STUDENTS.student_ms.name)} (Middle School) ⚡
                 </button>
               </div>
             </div>
@@ -4545,18 +5129,18 @@ Return strict raw JSON with:
             <div>
               <label class="block text-xs font-bold text-slate-700 mb-1">School Subject:</label>
               <select id="assistant-subject" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500">
-                <option value="Science">Science & Biology</option>
-                <option value="Math">Math & Numbers</option>
-                <option value="Social Studies">Social Studies & Geography</option>
-                <option value="Spelling">Spelling & Vocabulary</option>
-                <option value="Reading">Reading & Literature</option>
+                <option value="Science">Science &amp; Biology</option>
+                <option value="Math">Math &amp; Numbers</option>
+                <option value="Social Studies">Social Studies &amp; Geography</option>
+                <option value="Spelling">Spelling &amp; Vocabulary</option>
+                <option value="Reading">Reading &amp; Literature</option>
                 <option value="General Studies">General Studies</option>
               </select>
             </div>
 
             <div>
               <label class="block text-xs font-bold text-slate-700 mb-1">Topic or Lesson Title:</label>
-              <input type="text" id="assistant-title" placeholder="e.g. Insect Anatomy, Fractions Addition, Continents & Oceans" 
+              <input type="text" id="assistant-title" placeholder="e.g. Insect Anatomy, Fractions Addition, Continents &amp; Oceans" 
                      class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
             </div>
 
@@ -4568,11 +5152,11 @@ Return strict raw JSON with:
           </div>
 
           <div class="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
-            <button type="button" onclick="window.DadApp.closeModal()" class="px-4 py-2.5 rounded-xl text-xs font-bold text-slate-500 hover:text-slate-800">
+            <button type="button" data-action="close-modal" class="px-4 py-2.5 rounded-xl text-xs font-bold text-slate-500 hover:text-slate-800">
               Cancel
             </button>
-            <button type="button" onclick="window.DadApp.buildFromTopicAssistant()" class="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-md transition-all active:scale-95 flex items-center gap-1.5">
-              <span>🚀 Generate Unit & Quiz</span>
+            <button type="button" data-action="build-topic-assistant" class="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-md transition-all active:scale-95 flex items-center gap-1.5">
+              <span>🚀 Generate Unit &amp; Quiz</span>
             </button>
           </div>
         </div>
@@ -4604,6 +5188,7 @@ Return strict raw JSON with:
     }
 
     showAnalysisErrorModal(errMsg) {
+      const safeErr = escapeHtml(sanitizeErrorMessage(errMsg));
       this.openModal(`
         <div class="space-y-4 text-left">
           <div class="flex items-center gap-3">
@@ -4616,7 +5201,7 @@ Return strict raw JSON with:
 
           <div class="p-4 bg-rose-50 rounded-2xl border border-rose-200 text-xs text-rose-900 font-mono space-y-1">
             <strong>Error Details:</strong>
-            <p class="text-[11px] break-words">${errMsg}</p>
+            <p class="text-[11px] break-words">${safeErr}</p>
           </div>
 
           <p class="text-xs text-slate-600">
@@ -4624,10 +5209,10 @@ Return strict raw JSON with:
           </p>
 
           <div class="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-100">
-            <button onclick="window.DadApp.openApiKeyModal()" class="px-4 py-2.5 rounded-xl border border-slate-300 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all">
+            <button type="button" data-action="open-api-key-modal" class="px-4 py-2.5 rounded-xl border border-slate-300 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all">
               🔑 Update API Key
             </button>
-            <button onclick="window.DadApp.closeModal(); window.DadApp.showNoApiKeyModal();" class="px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-md transition-all">
+            <button type="button" data-action="open-no-api-modal" class="px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-md transition-all">
               📝 Use Topic Assistant
             </button>
           </div>
@@ -4635,12 +5220,24 @@ Return strict raw JSON with:
       `);
     }
 
+    saveProfileNames() {
+      const esInput = document.getElementById('profile-name-es');
+      const msInput = document.getElementById('profile-name-ms');
+      if (esInput) setProfileDisplayName('student_es', esInput.value);
+      if (msInput) setProfileDisplayName('student_ms', msInput.value);
+      alert('Display names saved locally on this device.');
+      this.renderHeader();
+      this.renderCurrentView();
+    }
+
     saveApiKey() {
       const input = document.getElementById('gemini-key-input');
-      if (input) {
+      if (input && input.value.trim()) {
         setGeminiApiKey(input.value);
         alert('Gemini API Key saved successfully!');
         this.renderCurrentView();
+      } else {
+        alert('Please paste a Gemini API Key first.');
       }
     }
 
@@ -4651,17 +5248,20 @@ Return strict raw JSON with:
     }
 
     exportData() {
-      const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(this.units, null, 2));
+      const activeUnits = this.getStudentUnits(this.currentStudentId).map(u =>
+        sanitizeUnitObject(u, this.currentStudentId, true)
+      ).filter(Boolean);
+      const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(activeUnits, null, 2));
       const downloadAnchor = document.createElement('a');
       downloadAnchor.setAttribute("href", dataStr);
-      downloadAnchor.setAttribute("download", `dadwork_backup_${new Date().toISOString().split('T')[0]}.json`);
+      downloadAnchor.setAttribute("download", `dadwork_backup_${this.currentStudentId}_${new Date().toISOString().split('T')[0]}.json`);
       document.body.appendChild(downloadAnchor);
       downloadAnchor.click();
       downloadAnchor.remove();
     }
 
     resetDefaults() {
-      if (confirm("Reset homework units back to default sample units for Caleb and Christian?")) {
+      if (confirm("Reset homework units back to default sample units?")) {
         localStorage.removeItem(STORAGE_KEY_UNITS);
         this.units = [...INITIAL_UNITS];
         this.saveUnits();

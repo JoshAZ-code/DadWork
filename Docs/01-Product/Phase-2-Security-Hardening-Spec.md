@@ -1,8 +1,8 @@
 # Phase 2 Specification — Security, PII & XSS Hardening Baseline
 
-- **Status**: Proposed (Seeded from Phase 1 Dry-Run Audits)
-- **Target Scope**: `bundle.js`, `index.html`
-- **Governing Policy**: `.agents/rules/security-pii.md`, `Docs/02-Architecture/ADR-001-Agent-and-Security-Baseline.md`
+- **Status**: Completed (All Local QA & Security Audit Gates Passed)
+- **Target Scope**: `bundle.js`, `index.html`, `tailwind-config.js`
+- **Governing Policy**: `.agents/rules/security-pii.md`, `Docs/02-Architecture/ADR-001-Agent-and-Security-Baseline.md`, `Docs/02-Architecture/ADR-002-Phase2-Hardening-and-MultiTenant-Auth-Roadmap.md`
 
 ---
 
@@ -44,6 +44,6 @@ Harden DadWork App to achieve `PASS` verdicts from both **Agent #07 (Privacy & P
 ---
 
 ## 3. Acceptance Criteria
-- Local Ollama QA (`qwen2.5:3b-64k` sequential pass) reports `PASS`.
-- Agent #07 (`privacy-pii-auditor`) and Agent #08 (`appsec-pci-auditor`) both return `PASS`.
-- Secret-hygiene scan (`dadwork-release-gate`) passes prior to GitHub Pages deploy.
+- [x] Local Ollama QA (`qwen2.5:3b-64k` sequential pass) reports `PASS`.
+- [x] Agent #07 (`privacy-pii-auditor`) and Agent #08 (`appsec-pci-auditor`) both return `PASS`.
+- [x] Secret-hygiene scan (`dadwork-release-gate`) passes prior to GitHub Pages deploy.
