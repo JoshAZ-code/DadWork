@@ -62,7 +62,7 @@ export class QuizRunner {
         <!-- Top Bar: Timer, Progress & Student Badge -->
         <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm flex items-center justify-between gap-3">
           <div class="flex items-center gap-2">
-            <span class="text-xl">${this.student.id === 'caleb' ? '⚡' : '🦸‍♂️'}</span>
+            <span class="text-xl">${this.student.id === 'student_ms' ? '⚡' : '🦸‍♂️'}</span>
             <div>
               <div class="text-xs font-bold text-slate-800">${this.student.name}'s Quiz</div>
               <div class="text-[11px] text-slate-500">${this.unit.title}</div>

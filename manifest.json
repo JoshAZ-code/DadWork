@@ -1,7 +1,7 @@
 {
   "name": "DadWork - Homework App",
   "short_name": "DadWork",
-  "description": "Interactive study units, quizzes, and progression tracking for Caleb & Christian with Dad humor",
+  "description": "Interactive study units, quizzes, and progression tracking for Elementary & Middle School Students with Dad humor",
   "start_url": "./index.html",
   "display": "standalone",
   "background_color": "#f8fafc",

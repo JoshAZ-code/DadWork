@@ -1,9 +1,9 @@
 // DadWork App - Student Profiles, Personas, and Tailored Dad Dialogue
 
 export const STUDENTS = {
-  caleb: {
-    id: 'caleb',
-    name: 'Caleb',
+  student_ms: {
+    id: 'student_ms',
+    name: 'Middle School Student',
     gradeLevel: 'Middle School',
     theme: {
       primary: '#2563eb', // Athletic royal blue
@@ -25,15 +25,15 @@ export const STUDENTS = {
     dadTone: 'Sarcastic-affectionate sports coach dad who loves gaming and superhero banter',
     dialogue: {
       welcome: [
-        "What's good, Caleb! Ready to drop a 40-point game on this homework?",
+        "What's good, Middle School Student! Ready to drop a 40-point game on this homework?",
         "Suit up, Avenger! Today's mission: conquering this study guide.",
         "Fortnite lobby is closed until this unit is 100% complete, captain!",
         "Time for the main event! In this corner: Middle School homework. In the other: The Champ!"
       ],
       lessonIntro: [
-        "Alright Caleb, gather round the kitchen table. Let's break this down like game film.",
+        "Alright Middle School Student, gather round the kitchen table. Let's break this down like game film.",
         "Here's the tactical playbook. Read through this before you go rushing onto the field.",
-        "Tony Stark didn't build the Iron Man suit in 5 minutes, Caleb. Check out how this works first."
+        "Tony Stark didn't build the Iron Man suit in 5 minutes, Middle School Student. Check out how this works first."
       ],
       pacingEncouragement: {
         thoughtful: [
@@ -74,9 +74,9 @@ export const STUDENTS = {
     ]
   },
 
-  christian: {
-    id: 'christian',
-    name: 'Christian',
+  student_es: {
+    id: 'student_es',
+    name: 'Elementary Student',
     gradeLevel: 'Elementary School',
     theme: {
       primary: '#f59e0b', // Warm amber / cartoon sun
@@ -98,10 +98,10 @@ export const STUDENTS = {
     dadTone: 'Goofy, big-hearted cartoon dad who loves silly sound effects, superhero sidekick banter, and high energy',
     dialogue: {
       welcome: [
-        "Zoo-Wee Mama, Christian! Look who entered the study cave today!",
+        "Zoo-Wee Mama, Elementary Student! Look who entered the study cave today!",
         "Captain Man and Kid Danger need your super brain to crack this homework mission!",
         "BEE-DOO BEE-DOO! Homework alert! Get your banana snack and let's roll!",
-        "Bark Knight reporting for duty! Sniffing out 100% scores with Christian!"
+        "Bark Knight reporting for duty! Sniffing out 100% scores with Elementary Student!"
       ],
       lessonIntro: [
         "Alright little dude, Dad's pulling up a chair! Let's solve this like a Dog Man comic strip.",
@@ -152,8 +152,8 @@ export const STUDENTS = {
 // the progression graphs immediately for both boys!
 export const INITIAL_UNITS = [
   {
-    id: 'unit_christian_math_1',
-    studentId: 'christian',
+    id: 'unit_student_es_math_1',
+    studentId: 'student_es',
     title: 'Adding 2-Digit Numbers with Regrouping',
     subject: 'Math',
     dateAdded: '2026-10-14',
@@ -236,7 +236,7 @@ export const INITIAL_UNITS = [
         percentage: 80,
         timeSeconds: 154, // Much more thoughtful!
         pacingVerdict: 'thoughtful',
-        dadFeedback: "Big improvement! Christian took his time, double checked the Ones column, and scored an 80%! One more to 100%!"
+        dadFeedback: "Big improvement! Elementary Student took his time, double checked the Ones column, and scored an 80%! One more to 100%!"
       },
       {
         attemptNumber: 3,
@@ -252,8 +252,8 @@ export const INITIAL_UNITS = [
   },
 
   {
-    id: 'unit_christian_spelling_1',
-    studentId: 'christian',
+    id: 'unit_student_es_spelling_1',
+    studentId: 'student_es',
     title: 'Week 7 Superhero Spelling Words',
     subject: 'Spelling',
     dateAdded: '2026-10-15',
@@ -320,7 +320,7 @@ export const INITIAL_UNITS = [
         percentage: 60,
         timeSeconds: 90,
         pacingVerdict: 'thoughtful',
-        dadFeedback: "Great try! Christian nailed 'danger' and 'secret'. Remember 'friend' has an 'ie' in the middle!"
+        dadFeedback: "Great try! Elementary Student nailed 'danger' and 'secret'. Remember 'friend' has an 'ie' in the middle!"
       },
       {
         attemptNumber: 2,
@@ -336,8 +336,8 @@ export const INITIAL_UNITS = [
   },
 
   {
-    id: 'unit_caleb_math_1',
-    studentId: 'caleb',
+    id: 'unit_student_ms_math_1',
+    studentId: 'student_ms',
     title: 'Pre-Algebra: Solving One-Step Equations',
     subject: 'Math',
     dateAdded: '2026-10-13',
@@ -386,7 +386,7 @@ export const INITIAL_UNITS = [
       {
         id: 'cq4',
         type: 'multiple-choice',
-        question: "In FIFA, Caleb scored 3 times as many goals as his opponent (3g). If Caleb scored 6 goals (3g = 6), how many did his opponent score?",
+        question: "In FIFA, Middle School Student scored 3 times as many goals as his opponent (3g). If Middle School Student scored 6 goals (3g = 6), how many did his opponent score?",
         options: ["g = 2", "g = 3", "g = 18", "g = 9"],
         correctIndex: 0,
         explanation: "3g = 6 -> divide by 3 -> g = 2 goals!"
@@ -419,7 +419,7 @@ export const INITIAL_UNITS = [
         percentage: 80,
         timeSeconds: 180,
         pacingVerdict: 'thoughtful',
-        dadFeedback: "Much better pace! Caleb isolated the variables with confidence. One small math slip on problem 5."
+        dadFeedback: "Much better pace! Middle School Student isolated the variables with confidence. One small math slip on problem 5."
       },
       {
         attemptNumber: 3,
@@ -435,8 +435,8 @@ export const INITIAL_UNITS = [
   },
 
   {
-    id: 'unit_caleb_science_1',
-    studentId: 'caleb',
+    id: 'unit_student_ms_science_1',
+    studentId: 'student_ms',
     title: 'Earth Science: Plate Tectonics & Earthquakes',
     subject: 'Science',
     dateAdded: '2026-10-16',

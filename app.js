@@ -12,7 +12,7 @@ const STORAGE_KEY_STUDENT = 'dadwork_selected_student';
 
 class DadWorkApp {
   constructor() {
-    this.currentStudentId = localStorage.getItem(STORAGE_KEY_STUDENT) || 'christian';
+    this.currentStudentId = localStorage.getItem(STORAGE_KEY_STUDENT) || 'student_es';
     this.currentView = 'dashboard'; // 'dashboard', 'units', 'study', 'quiz', 'progression', 'upload', 'jokes', 'settings'
     this.activeUnitId = null;
     this.activeQuizRunner = null;
@@ -43,7 +43,7 @@ class DadWorkApp {
   }
 
   getStudent() {
-    return STUDENTS[this.currentStudentId] || STUDENTS.christian;
+    return STUDENTS[this.currentStudentId] || STUDENTS.student_es;
   }
 
   getStudentUnits(studentId = null) {
@@ -87,7 +87,7 @@ class DadWorkApp {
     if (!headerContainer) return;
 
     const student = this.getStudent();
-    const otherStudentId = student.id === 'caleb' ? 'christian' : 'caleb';
+    const otherStudentId = student.id === 'student_ms' ? 'student_es' : 'student_ms';
     const otherStudent = STUDENTS[otherStudentId];
 
     headerContainer.innerHTML = `
@@ -231,7 +231,7 @@ class DadWorkApp {
             </p>
           </div>
           <div class="absolute -right-4 -bottom-6 text-9xl opacity-20 select-none pointer-events-none">
-            ${student.id === 'caleb' ? '⚽' : '🍌'}
+            ${student.id === 'student_ms' ? '⚽' : '🍌'}
           </div>
         </div>
 
@@ -700,11 +700,11 @@ class DadWorkApp {
             <strong>Preferred Child Hint:</strong> Auto-detection looks at the worksheet name, but defaults to:
           </div>
           <div class="flex items-center gap-2">
-            <button onclick="window.DadApp.switchStudent('christian')" class="px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${this.currentStudentId === 'christian' ? 'bg-amber-500 text-white' : 'bg-white border text-slate-600'}">
-              Christian
+            <button onclick="window.DadApp.switchStudent('student_es')" class="px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${this.currentStudentId === 'student_es' ? 'bg-amber-500 text-white' : 'bg-white border text-slate-600'}">
+              Elementary Student
             </button>
-            <button onclick="window.DadApp.switchStudent('caleb')" class="px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${this.currentStudentId === 'caleb' ? 'bg-blue-600 text-white' : 'bg-white border text-slate-600'}">
-              Caleb
+            <button onclick="window.DadApp.switchStudent('student_ms')" class="px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${this.currentStudentId === 'student_ms' ? 'bg-blue-600 text-white' : 'bg-white border text-slate-600'}">
+              Middle School Student
             </button>
           </div>
         </div>
@@ -809,12 +809,12 @@ class DadWorkApp {
             <label class="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">Assigned Student</label>
             <div class="flex items-center gap-3">
               <label class="flex items-center gap-2 cursor-pointer p-3 rounded-xl border border-slate-200 bg-slate-50 has-[:checked]:border-indigo-600 has-[:checked]:bg-indigo-50/50">
-                <input type="radio" name="confirm-student" value="christian" ${window._pendingNewUnit.studentId === 'christian' ? 'checked' : ''} onchange="window._pendingNewUnit.studentId = 'christian'" />
-                <span class="text-sm font-bold">Christian (Elementary) 🦸‍♂️</span>
+                <input type="radio" name="confirm-student" value="student_es" ${window._pendingNewUnit.studentId === 'student_es' ? 'checked' : ''} onchange="window._pendingNewUnit.studentId = 'student_es'" />
+                <span class="text-sm font-bold">Elementary Student (Elementary) 🦸‍♂️</span>
               </label>
               <label class="flex items-center gap-2 cursor-pointer p-3 rounded-xl border border-slate-200 bg-slate-50 has-[:checked]:border-indigo-600 has-[:checked]:bg-indigo-50/50">
-                <input type="radio" name="confirm-student" value="caleb" ${window._pendingNewUnit.studentId === 'caleb' ? 'checked' : ''} onchange="window._pendingNewUnit.studentId = 'caleb'" />
-                <span class="text-sm font-bold">Caleb (Middle School) ⚡</span>
+                <input type="radio" name="confirm-student" value="student_ms" ${window._pendingNewUnit.studentId === 'student_ms' ? 'checked' : ''} onchange="window._pendingNewUnit.studentId = 'student_ms'" />
+                <span class="text-sm font-bold">Middle School Student (Middle School) ⚡</span>
               </label>
             </div>
           </div>
@@ -1009,7 +1009,7 @@ class DadWorkApp {
   }
 
   resetDefaults() {
-    if (confirm("Reset homework units back to default sample units for Caleb and Christian?")) {
+    if (confirm("Reset homework units back to default sample units for Middle School Student and Elementary Student?")) {
       localStorage.removeItem(STORAGE_KEY_UNITS);
       this.units = [...INITIAL_UNITS];
       this.saveUnits();

@@ -17,7 +17,7 @@ export function setGeminiApiKey(key) {
 /**
  * Analyze an uploaded multi-page homework packet or video scan using Gemini 1.5 Flash
  * @param {Array<{data: string, mimeType: string, name?: string}>} pages - Array of page images/videos in base64 data URLs
- * @param {string} preferredStudentId - Optional student hint ('caleb' or 'christian')
+ * @param {string} preferredStudentId - Optional student hint ('student_ms' or 'student_es')
  */
 export async function analyzeWorksheetPacket(pages, preferredStudentId = '') {
   if (!pages || pages.length === 0) {
@@ -34,22 +34,22 @@ export async function analyzeWorksheetPacket(pages, preferredStudentId = '') {
 
   const promptText = `
 You are the AI engine for "DadWork", an interactive homework app built by a loving, witty dad for his two sons:
-- Caleb: Middle School. Interests: Marvel movies (Avengers, Spider-Man, Iron Man), Soccer & FIFA, WWE wrestling, NBA basketball, NFL football, video games (Fortnite, Rocket League).
-- Christian: Elementary School. Interests: TV shows (Henry Danger / Captain Man), Roblox games (Dandy's World), Minions movies (bananas, silly laughs), Peppa Pig (Daddy Pig muddy puddles), books (Dog Man by Dav Pilkey, Diary of a Wimpy Kid "Zoo-Wee Mama!").
+- Middle School Student: Middle School. Interests: Marvel movies (Avengers, Spider-Man, Iron Man), Soccer & FIFA, WWE wrestling, NBA basketball, NFL football, video games (Fortnite, Rocket League).
+- Elementary Student: Elementary School. Interests: TV shows (Henry Danger / Captain Man), Roblox games (Dandy's World), Minions movies (bananas, silly laughs), Peppa Pig (Daddy Pig muddy puddles), books (Dog Man by Dav Pilkey, Diary of a Wimpy Kid "Zoo-Wee Mama!").
 
 ANALYZE THIS MULTI-PAGE HOMEWORK PACKET / STUDY GUIDE (Containing ${pages.length} page(s) or scan):
 1. Review all pages in order.
-2. Identify who this homework belongs to (either "caleb" or "christian"). Look at student name handwriting, grade level, topic difficulty. If unclear, default to "${preferredStudentId || 'christian'}".
+2. Identify who this homework belongs to (either "student_ms" or "student_es"). Look at student name handwriting, grade level, topic difficulty. If unclear, default to "${preferredStudentId || 'student_es'}".
 3. Identify the School Subject: ("Math", "Spelling", "Vocabulary", "Science", "Social Studies", "Reading", or "English").
 4. Determine a clear Unit Title summarizing the entire packet.
 5. Synthesize the whole packet and produce:
-   a) A unified study guide / kitchen table lesson explaining how to perform the exercises across the packet. Write this in a warm, funny Dad tone incorporating the child's specific interests (Marvel/gaming/sports for Caleb, Minions/Dog Man/Henry Danger for Christian).
+   a) A unified study guide / kitchen table lesson explaining how to perform the exercises across the packet. Write this in a warm, funny Dad tone incorporating the child's specific interests (Marvel/gaming/sports for Middle School Student, Minions/Dog Man/Henry Danger for Elementary Student).
    b) 4 to 8 key memorization items (flashcards or spelling words with phonetic/meaning clues) synthesizing the core concepts across all pages.
    c) A comprehensive quiz with between 5 and 10 questions (never more than 10) covering the different exercises in the packet. Questions can be multiple-choice (4 options with correctIndex 0-3) or text-input (for spelling/vocab). Provide clear explanations for each question.
 
 RETURN STRICTLY RAW JSON (no markdown formatting, no code fences) with this exact schema:
 {
-  "studentId": "caleb" or "christian",
+  "studentId": "student_ms" or "student_es",
   "subject": "Math" | "Spelling" | "Vocabulary" | "Science" | "Social Studies" | "Other",
   "title": "Short Descriptive Title",
   "notes": "Extracted summary of what was covered across the ${pages.length} pages",
@@ -129,12 +129,12 @@ export async function analyzeWorksheetImage(base64Data, mimeType, preferredStude
 }
 
 function simulateMultiPageAnalysis(pages, preferredStudentId) {
-  const isCaleb = preferredStudentId === 'caleb';
+  const isMiddleSchool = preferredStudentId === 'student_ms';
   const pageCount = pages ? pages.length : 1;
 
-  if (isCaleb) {
+  if (isMiddleSchool) {
     return {
-      studentId: 'caleb',
+      studentId: 'student_ms',
       subject: 'Math',
       title: `Middle School Algebra & Geometry (${pageCount}-Page Packet)`,
       notes: `Combined study packet spanning ${pageCount} pages covering algebraic expressions and polygon areas.`,
@@ -198,7 +198,7 @@ function simulateMultiPageAnalysis(pages, preferredStudentId) {
     };
   } else {
     return {
-      studentId: 'christian',
+      studentId: 'student_es',
       subject: 'Science',
       title: `Elementary Science: Animal Habitats & Lifecycles (${pageCount}-Page Packet)`,
       notes: `Complete multi-page study packet covering animal habitats, food chains, and adaptations.`,

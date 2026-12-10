@@ -19,7 +19,7 @@ export function renderStudyView(unit, student) {
           <span>←</span> Back to All Homework Units
         </button>
         <div class="flex items-center gap-2">
-          <span class="text-xs font-black uppercase tracking-wider px-3 py-1 rounded-full ${student.id === 'caleb' ? 'bg-blue-100 text-blue-800' : 'bg-amber-100 text-amber-900'}">
+          <span class="text-xs font-black uppercase tracking-wider px-3 py-1 rounded-full ${student.id === 'student_ms' ? 'bg-blue-100 text-blue-800' : 'bg-amber-100 text-amber-900'}">
             ${student.name} • ${unit.subject}
           </span>
         </div>
@@ -33,7 +33,7 @@ export function renderStudyView(unit, student) {
           <p class="text-sm sm:text-base opacity-95 max-w-2xl">${guide.summary}</p>
         </div>
         <div class="absolute -right-4 -bottom-4 text-8xl opacity-15 select-none pointer-events-none">
-          ${student.id === 'caleb' ? '⚽' : '🦸‍♂️'}
+          ${student.id === 'student_ms' ? '⚽' : '🦸‍♂️'}
         </div>
       </div>
 
@@ -70,7 +70,7 @@ export function renderStudyView(unit, student) {
             <div>
               <h3 class="text-lg font-black text-slate-900">Dad's Kitchen Table Walkthrough</h3>
               <p class="text-xs text-slate-500">
-                ${student.id === 'caleb' 
+                ${student.id === 'student_ms' 
                   ? 'Breaking this down like game film before the big kickoff.' 
                   : 'Pulling up a chair with silly cartoons and super-hero hints!'}
               </p>

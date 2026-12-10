@@ -26,7 +26,7 @@ This ADR grants **System Architect sign-off** on the Phase 2 hardening architect
    - Canonical opaque profile IDs and generic default labels:
      - `student_es` — Grade band: `Elementary School`, default fallback label: `Elementary Explorer`
      - `student_ms` — Grade band: `Middle School`, default fallback label: `Middle School Champ`
-   - In `BIOLOGICAL_DIAGRAMS`, replace `calebDadTip` / `christianDadTip` with `tips: { student_ms: "...", student_es: "..." }`.
+   - In `BIOLOGICAL_DIAGRAMS`, replace `msDadTip` / `esDadTip` with `tips: { student_ms: "...", student_es: "..." }`.
 
 2. **Local-Only Display Nicknames (`dadwork_profile_names`)**:
    - Store optional parent-customized nicknames strictly in browser `localStorage` under `dadwork_profile_names`:
@@ -39,12 +39,12 @@ This ADR grants **System Architect sign-off** on the Phase 2 hardening architect
 
 3. **Backward-Compatible `localStorage` & URL Migration (`migrateLegacyProfiles()`)**:
    - Execute a deterministic idempotent migration inside `DadWorkApp` constructor **before** `loadUnits()`:
-     - `LEGACY_STUDENT_ID_MAP = { caleb: 'student_ms', christian: 'student_es' }`
+     - `LEGACY_STUDENT_ID_MAP = { student_ms: 'student_ms', student_es: 'student_es' }`
      - `LEGACY_UNIT_ID_MAP`:
-       - `unit_christian_science_1` -> `unit_es_science_1`
-       - `unit_caleb_biology_1` -> `unit_ms_biology_1`
-       - `unit_christian_math_1` -> `unit_es_math_1`
-       - `unit_caleb_math_1` -> `unit_ms_math_1`
+       - `unit_student_es_science_1` -> `unit_es_science_1`
+       - `unit_student_ms_biology_1` -> `unit_ms_biology_1`
+       - `unit_student_es_math_1` -> `unit_es_math_1`
+       - `unit_student_ms_math_1` -> `unit_ms_math_1`
      - Remap `dadwork_selected_student` via `LEGACY_STUDENT_ID_MAP` (default `'student_es'`).
      - Remap every stored unit in `dadwork_study_units_v1`: rewrite `unit.studentId` via `normalizeStudentId()`, remap legacy initial unit IDs via `LEGACY_UNIT_ID_MAP` while **preserving existing `attempts`**, strip legacy un-sanitized raw `.docx`/video binaries from `sourcePages`, and persist migrated units back once.
      - Normalize incoming `?student=`, `?unit=`, and `#unit_data=` URL parameters through the same `LEGACY_STUDENT_ID_MAP` / `LEGACY_UNIT_ID_MAP` helpers so previously copied share links continue working.

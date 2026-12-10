@@ -204,8 +204,8 @@ function generateProgressionSVG(attempts, student) {
     areaD = `${pathD} L ${points[points.length - 1].x} ${paddingTop + chartHeight} L ${points[0].x} ${paddingTop + chartHeight} Z`;
   }
 
-  const primaryColor = student.id === 'caleb' ? '#2563eb' : '#f59e0b';
-  const fillColor = student.id === 'caleb' ? 'rgba(37, 99, 235, 0.12)' : 'rgba(245, 158, 11, 0.15)';
+  const primaryColor = student.id === 'student_ms' ? '#2563eb' : '#f59e0b';
+  const fillColor = student.id === 'student_ms' ? 'rgba(37, 99, 235, 0.12)' : 'rgba(245, 158, 11, 0.15)';
 
   return `
     <svg viewBox="0 0 ${width} ${height}" class="w-full max-w-[640px] mx-auto overflow-visible select-none" style="min-width: 320px;">

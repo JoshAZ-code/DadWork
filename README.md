@@ -1,16 +1,16 @@
 # 👨‍👦 DadWork - Interactive Homework & Study App
 
-A tailored homework study guide and quiz app built by Dad for **Caleb** (Middle School) and **Christian** (Elementary School).
+A tailored homework study guide and quiz app built for **Middle School** (`student_ms`) and **Elementary School** (`student_es`) students.
 
 ---
 
 ## 🌟 Key Features
 
 ### 1. Tailored Dialogue, Humor & Analogies
-* **Caleb (Middle School)**:
+* **Middle School Profile (`student_ms`)**:
   * Themes & Analogies: Marvel movies (Iron Man, Avengers, Spider-Man), Soccer (FIFA), NBA basketball, NFL football, WWE wrestling, and video games (Fortnite, Rocket League).
   * Tone: Sarcastic-affectionate sports coach dad who loves gaming and superhero banter.
-* **Christian (Elementary School)**:
+* **Elementary School Profile (`student_es`)**:
   * Themes & Analogies: TV shows (*Henry Danger* / Captain Man), Roblox (*Dandy's World*), Minions movies (*bananas!*), *Peppa Pig* (Daddy Pig's muddy puddles), *Dog Man* (Dav Pilkey comic style), and *Diary of a Wimpy Kid* ("Zoo-Wee Mama!").
   * Tone: Goofy, energetic cartoon dad with funny sound effects and enthusiastic encouragement.
 
@@ -34,7 +34,7 @@ A tailored homework study guide and quiz app built by Dad for **Caleb** (Middle 
 ### 5. Camera & Google Photos Intake
 * Upload homework by snapping a picture directly from phone camera or choosing from Google Photos / gallery.
 * Powered by Google Gemini Vision API (with a built-in smart simulation engine if no API key is provided).
-* Auto-identifies student (Caleb vs. Christian), subject, and extracts structured lessons, cards, and quizzes with a 1-tap confirmation drawer.
+* Auto-identifies grade band (Middle School vs. Elementary School), subject, and extracts structured lessons, cards, and quizzes with a 1-tap confirmation drawer.
 
 ### 6. Dad Joke Locker
 * High scores (80%+) unlock corny, groan-worthy dad jokes in each boy's personal locker!

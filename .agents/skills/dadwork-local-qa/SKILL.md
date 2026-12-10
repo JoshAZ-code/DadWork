@@ -36,4 +36,4 @@ Run all three local QA agents via the `ollama-local` MCP server (`ollama_generat
 - **Model**: `gemma3:4b`
 - **Input**: Modified UI copy, study guide/quiz templates, or modal error states.
 - **Prompt Template**:
-  > You are Agent #11 (UX, Persona & Edge-Case QA) for DadWork App. Check age-appropriateness for Caleb (Middle School: Marvel, FIFA, Fortnite) and Christian (Elementary: Minions, Dog Man, Henry Danger), plus offline/no-API-key clarity and mobile layout edge cases. Reply with `VERDICT: PASS|WARN|BLOCK` and actionable notes.
+  > You are Agent #11 (UX, Persona & Edge-Case QA) for DadWork App. Check age-appropriateness for Middle School (`student_ms`: Marvel, FIFA, Fortnite) and Elementary (`student_es`: Minions, Dog Man, Henry Danger), plus offline/no-API-key clarity and mobile layout edge cases. Reply with `VERDICT: PASS|WARN|BLOCK` and actionable notes.

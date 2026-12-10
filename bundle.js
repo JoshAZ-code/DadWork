@@ -63,8 +63,8 @@
   }
 
   function normalizeStudentId(id) {
-    if (id === 'caleb' || id === 'student_ms') return 'student_ms';
-    if (id === 'christian' || id === 'student_es') return 'student_es';
+    if (id === 'student_ms') return 'student_ms';
+    if (id === 'student_es') return 'student_es';
     return 'student_es';
   }
 
@@ -97,8 +97,7 @@
     const studentId = normalizeStudentId(raw.studentId || fallbackStudentId);
     const rawId = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `unit_${studentId}_${Date.now()}`;
     const safeId = rawId
-      .replace(/caleb/gi, 'ms')
-      .replace(/christian/gi, 'es')
+      
       .replace(/[^A-Za-z0-9_-]/g, '_');
 
     const diagramType = (raw.diagramType === 'insect' || raw.diagramType === 'flower') ? raw.diagramType : null;
@@ -367,11 +366,11 @@
       title: "Insect & Bug Anatomy (3 Main Body Regions)",
       description: "Every true insect has 3 main body segments, 2 antennae, and 6 jointed legs attached to the middle thorax!",
       parts: [
-        { id: 'A', name: 'Antennae (Feelers)', role: 'Sensory feelers used for smelling, touching, and sensing vibrations/danger', calebDadTip: "Like Spider-Man's Spidey-Sense or a FIFA radar tracking defenders!", christianDadTip: "Like Captain Man's super radar in the Man Cave sniffing out danger! BEE-DOO!" },
-        { id: 'B', name: 'Head', role: 'Front body segment containing compound eyes, mouthparts, and the insect brain', calebDadTip: "The command center where Tony Stark's HUD interface sits!", christianDadTip: "Where the bug wears its Minion goggles to look for sweet bananas!" },
-        { id: 'C', name: 'Thorax (Middle Section)', role: 'The muscular engine segment! ALL 6 legs and wings are attached right here', calebDadTip: "The turbo engine of a Rocket League Octane car! All 6 wheels/legs plug in here.", christianDadTip: "Kid Danger's jetpack zone! Holds all 6 legs so the bug can zoom!" },
-        { id: 'D', name: 'Abdomen (Rear Segment)', role: 'The largest rear section containing the stomach, heart, and sting/defense', calebDadTip: "The fuel tank where the bug digests snacks—like drinking a Fortnite chug jug!", christianDadTip: "The bug's big tummy! Just like Daddy Pig's muddy puddle tummy!" },
-        { id: 'E', name: '6 Jointed Legs', role: '3 pairs of jointed legs attached exclusively to the thorax for climbing and running', calebDadTip: "6 legs for maximum agility—even Messi couldn't dribble past that defense!", christianDadTip: "Dog Man counted: 1, 2, 3, 4, 5, 6 paws! Twice as many as Bark Knight!" }
+        { id: 'A', name: 'Antennae (Feelers)', role: 'Sensory feelers used for smelling, touching, and sensing vibrations/danger', msDadTip: "Like Spider-Man's Spidey-Sense or a FIFA radar tracking defenders!", esDadTip: "Like Captain Man's super radar in the Man Cave sniffing out danger! BEE-DOO!" },
+        { id: 'B', name: 'Head', role: 'Front body segment containing compound eyes, mouthparts, and the insect brain', msDadTip: "The command center where Tony Stark's HUD interface sits!", esDadTip: "Where the bug wears its Minion goggles to look for sweet bananas!" },
+        { id: 'C', name: 'Thorax (Middle Section)', role: 'The muscular engine segment! ALL 6 legs and wings are attached right here', msDadTip: "The turbo engine of a Rocket League Octane car! All 6 wheels/legs plug in here.", esDadTip: "Kid Danger's jetpack zone! Holds all 6 legs so the bug can zoom!" },
+        { id: 'D', name: 'Abdomen (Rear Segment)', role: 'The largest rear section containing the stomach, heart, and sting/defense', msDadTip: "The fuel tank where the bug digests snacks—like drinking a Fortnite chug jug!", esDadTip: "The bug's big tummy! Just like Daddy Pig's muddy puddle tummy!" },
+        { id: 'E', name: '6 Jointed Legs', role: '3 pairs of jointed legs attached exclusively to the thorax for climbing and running', msDadTip: "6 legs for maximum agility—even Messi couldn't dribble past that defense!", esDadTip: "Dog Man counted: 1, 2, 3, 4, 5, 6 paws! Twice as many as Bark Knight!" }
       ]
     },
     flower: {
@@ -379,11 +378,11 @@
       title: "Parts of a Flower & Plant Reproduction",
       description: "Flowers have specialized organs for attracting pollinators, creating pollen, and growing seeds!",
       parts: [
-        { id: 'A', name: 'Petal', role: 'Brightly colored, scented leaf that attracts bees, butterflies, and pollinators', calebDadTip: "Like the flashy neon skins in Fortnite or vibrant team kits in soccer!", christianDadTip: "Bright and colorful like a giant bunch of Minion bananas! Zoo-Wee Mama!" },
-        { id: 'B', name: 'Stamen (Anther & Filament)', role: 'The male reproductive organ that creates yellow powdery pollen', calebDadTip: "The striker on the pitch firing off pollen shots toward the goal!", christianDadTip: "The yellow pollen powder shakers! Rowley would sneeze if he smelled it!" },
-        { id: 'C', name: 'Pistil / Carpel (Stigma & Ovary)', role: 'The sticky center tube that catches pollen to fertilize baby seeds', calebDadTip: "The goalkeeper catching the cross! Keeps the seeds safe inside the ovary.", christianDadTip: "Sticky like chewed bubble gum from Swellview! Catches pollen like a net!" },
-        { id: 'D', name: 'Sepal', role: 'Small green leaf-like structures that protected the young flower bud before opening', calebDadTip: "Captain America's vibranium shield protecting the baby flower!", christianDadTip: "The cozy green pajamas the flower wore when it was just a tiny baby bud!" },
-        { id: 'E', name: 'Stem', role: 'Strong support stalk that carries water and nutrients up from the roots', calebDadTip: "The supply drop elevator carrying water all the way to the top!", christianDadTip: "A giant green drinking straw slurping up muddy puddle water from the ground!" }
+        { id: 'A', name: 'Petal', role: 'Brightly colored, scented leaf that attracts bees, butterflies, and pollinators', msDadTip: "Like the flashy neon skins in Fortnite or vibrant team kits in soccer!", esDadTip: "Bright and colorful like a giant bunch of Minion bananas! Zoo-Wee Mama!" },
+        { id: 'B', name: 'Stamen (Anther & Filament)', role: 'The male reproductive organ that creates yellow powdery pollen', msDadTip: "The striker on the pitch firing off pollen shots toward the goal!", esDadTip: "The yellow pollen powder shakers! Rowley would sneeze if he smelled it!" },
+        { id: 'C', name: 'Pistil / Carpel (Stigma & Ovary)', role: 'The sticky center tube that catches pollen to fertilize baby seeds', msDadTip: "The goalkeeper catching the cross! Keeps the seeds safe inside the ovary.", esDadTip: "Sticky like chewed bubble gum from Swellview! Catches pollen like a net!" },
+        { id: 'D', name: 'Sepal', role: 'Small green leaf-like structures that protected the young flower bud before opening', msDadTip: "Captain America's vibranium shield protecting the baby flower!", esDadTip: "The cozy green pajamas the flower wore when it was just a tiny baby bud!" },
+        { id: 'E', name: 'Stem', role: 'Strong support stalk that carries water and nutrients up from the roots', msDadTip: "The supply drop elevator carrying water all the way to the top!", esDadTip: "A giant green drinking straw slurping up muddy puddle water from the ground!" }
       ]
     }
   };
@@ -1420,16 +1419,16 @@ Return strict raw JSON with:
   }
 
   function simulateMultiPageAnalysis(pages, preferredStudentId) {
-    const isCaleb = normalizeStudentId(preferredStudentId) === 'student_ms';
+    const isMiddleSchool = normalizeStudentId(preferredStudentId) === 'student_ms';
     const pageCount = pages ? pages.length : 1;
     const allText = (pages || []).map(p => sanitizePiiText(p.extractedText || '').toLowerCase()).join(' ');
     const combined = allText;
 
-    const firstDocName = isCaleb ? "Middle School Study Packet" : "Elementary Study Packet";
+    const firstDocName = isMiddleSchool ? "Middle School Study Packet" : "Elementary Study Packet";
 
     // Math Detection
     if (combined.includes('math') || combined.includes('fraction') || combined.includes('multiply') || combined.includes('algebra') || combined.includes('division')) {
-      if (isCaleb) {
+      if (isMiddleSchool) {
         return {
           studentId: 'student_ms',
           subject: 'Math',
@@ -1508,19 +1507,19 @@ Return strict raw JSON with:
     // Spelling / Vocab Detection
     if (combined.includes('spell') || combined.includes('vocab') || combined.includes('word') || combined.includes('definition')) {
       return {
-        studentId: isCaleb ? 'student_ms' : 'student_es',
+        studentId: isMiddleSchool ? 'student_ms' : 'student_es',
         subject: 'Spelling',
         diagramType: null,
         title: `${firstDocName} (Spelling & Vocab Master)`,
         notes: `Extracted vocabulary lists and spelling rules from ${pageCount} document(s).`,
         studyGuide: {
-          summary: isCaleb ? "Unlock advanced vocabulary to sound like Tony Stark in the lab!" : "Dog Man and Captain Man spelling mission! Sound it out loud!",
+          summary: isMiddleSchool ? "Unlock advanced vocabulary to sound like Tony Stark in the lab!" : "Dog Man and Captain Man spelling mission! Sound it out loud!",
           keyRules: [
             "Break words down into syllables.",
             "Watch out for silent letters and vowel pairs.",
             "Say each syllable slowly before writing."
           ],
-          dadExample: isCaleb ? "Vocabulary is like assembling the Infinity Gauntlet—each word is another power stone." : "Zoo-Wee Mama! Spelling words right gets you extra dad jokes at dinner!"
+          dadExample: isMiddleSchool ? "Vocabulary is like assembling the Infinity Gauntlet—each word is another power stone." : "Zoo-Wee Mama! Spelling words right gets you extra dad jokes at dinner!"
         },
         memorizationItems: [
           { term: "Perseverance", definition: "Continuing through difficulty without giving up", type: "spelling" },
@@ -1543,7 +1542,7 @@ Return strict raw JSON with:
     // Geography / Social Studies Detection
     const isGeography = /geograph|continent|country|countries|capital|state|states|map|border|river|mountain|ocean|equator|latitude|longitude|hemisphere|compass|landform|region|climate|atlas|globe|social studies|world|america|europe|asia|africa/i.test(combined);
     if (isGeography) {
-      if (isCaleb) {
+      if (isMiddleSchool) {
         return {
           studentId: 'student_ms',
           subject: 'Social Studies',
@@ -1684,7 +1683,7 @@ Return strict raw JSON with:
     const isFlowerDiagram = /flower|petal|stamen|pistil|sepal|pollin|botany/i.test(combined);
     if (isFlowerDiagram) {
       return {
-        studentId: isCaleb ? 'student_ms' : 'student_es',
+        studentId: isMiddleSchool ? 'student_ms' : 'student_es',
         subject: 'Science',
         diagramType: 'flower',
         title: `Biology & Plant Reproduction (${firstDocName})`,
@@ -1764,7 +1763,7 @@ Return strict raw JSON with:
     const isInsectDiagram = /insect|bug|thorax|abdomen|antennae|jointed legs|exoskeleton/i.test(combined);
     if (isInsectDiagram) {
       return {
-        studentId: isCaleb ? 'student_ms' : 'student_es',
+        studentId: isMiddleSchool ? 'student_ms' : 'student_es',
         subject: 'Science',
         diagramType: 'insect',
         title: `Insect Anatomy: Bug Identification (${firstDocName})`,
@@ -1842,20 +1841,20 @@ Return strict raw JSON with:
 
     // Check if filename is generic (e.g. image.jpg, photo.jpg, IMG_001)
     const isGenericDoc = /^(image|img|photo|camera|dsc|screenshot|pic|picture|scan|frame|file|\d+|download)$/i.test((firstDocName || '').trim());
-    const effectiveTopic = isGenericDoc ? (isCaleb ? "STEM Logic & Science Analysis" : "Science & Nature Exploration") : firstDocName;
+    const effectiveTopic = isGenericDoc ? (isMiddleSchool ? "STEM Logic & Science Analysis" : "Science & Nature Exploration") : firstDocName;
     const effectiveSubject = isGenericDoc ? 'Science' : 'General Studies';
 
-    return buildSmartStudyUnit(isCaleb ? 'student_ms' : 'student_es', effectiveSubject, effectiveTopic, `Synthesized ${pageCount} document(s) on ${effectiveTopic}.`);
+    return buildSmartStudyUnit(isMiddleSchool ? 'student_ms' : 'student_es', effectiveSubject, effectiveTopic, `Synthesized ${pageCount} document(s) on ${effectiveTopic}.`);
   }
 
   function buildSmartStudyUnit(studentId, subject, topicTitle, customNotes = '', diagramType = null) {
-    const isCaleb = studentId === 'student_ms';
-    const cleanTopic = (topicTitle && topicTitle.trim()) ? topicTitle.trim() : (isCaleb ? "Middle School Challenge" : "Elementary Learning Mission");
+    const isMiddleSchool = studentId === 'student_ms';
+    const cleanTopic = (topicTitle && topicTitle.trim()) ? topicTitle.trim() : (isMiddleSchool ? "Middle School Challenge" : "Elementary Learning Mission");
     const sub = subject || 'General Studies';
 
     // 1. Math
     if (sub === 'Math' || /math|fraction|division|multiply|addition|subtract|geometry|algebra|number/i.test(cleanTopic)) {
-      if (isCaleb) {
+      if (isMiddleSchool) {
         return {
           studentId: 'student_ms',
           subject: 'Math',
@@ -1990,7 +1989,7 @@ Return strict raw JSON with:
 
     // 2. Science
     if (sub === 'Science' || /science|bio|animal|plant|insect|flower|body|cell|habitat|weather|solar|space/i.test(cleanTopic)) {
-      if (isCaleb) {
+      if (isMiddleSchool) {
         return {
           studentId: 'student_ms',
           subject: 'Science',
@@ -2125,7 +2124,7 @@ Return strict raw JSON with:
 
     // 3. Social Studies / Geography
     if (sub === 'Social Studies' || /geograph|continent|map|history|country|state|capital/i.test(cleanTopic)) {
-      if (isCaleb) {
+      if (isMiddleSchool) {
         return {
           studentId: 'student_ms',
           subject: 'Social Studies',
@@ -2226,13 +2225,13 @@ Return strict raw JSON with:
 
     // 4. General Studies / Reading Default
     return {
-      studentId: isCaleb ? 'student_ms' : 'student_es',
+      studentId: isMiddleSchool ? 'student_ms' : 'student_es',
       subject: 'Reading',
       diagramType: null,
       title: `${cleanTopic} (Mastery Unit)`,
       notes: customNotes || `Curated reading and critical thinking unit on ${cleanTopic}.`,
       studyGuide: {
-        summary: isCaleb 
+        summary: isMiddleSchool 
           ? `Tactical study breakdown for ${cleanTopic}. Master the key facts and dominate the quiz!` 
           : `Super Brain adventure with ${cleanTopic}! Captain Man says read carefully and conquer the quiz!`,
         keyRules: [
@@ -2240,7 +2239,7 @@ Return strict raw JSON with:
           "Identify key terms and definitions.",
           "Take your time to re-read each question before selecting your choice."
         ],
-        dadExample: isCaleb 
+        dadExample: isMiddleSchool 
           ? "Think like Tony Stark analyzing data: break complex questions into simple components." 
           : "Kid Danger rule: take your time and read the full question! Zoo-Wee Mama!"
       },
@@ -3105,31 +3104,11 @@ Return strict raw JSON with:
     migrateLegacyProfiles() {
       try {
         const rawStudent = localStorage.getItem(STORAGE_KEY_STUDENT);
-        if (rawStudent === 'caleb' || rawStudent === 'christian') {
+        if (rawStudent && rawStudent !== 'student_ms' && rawStudent !== 'student_es') {
           localStorage.setItem(STORAGE_KEY_STUDENT, normalizeStudentId(rawStudent));
         }
-        const rawNames = localStorage.getItem(STORAGE_KEY_PROFILE_NAMES);
-        if (rawNames) {
-          const parsedNames = JSON.parse(rawNames);
-          if (parsedNames && typeof parsedNames === 'object') {
-            let namesChanged = false;
-            if (typeof parsedNames.caleb === 'string') {
-              parsedNames.student_ms = parsedNames.student_ms || parsedNames.caleb;
-              delete parsedNames.caleb;
-              namesChanged = true;
-            }
-            if (typeof parsedNames.christian === 'string') {
-              parsedNames.student_es = parsedNames.student_es || parsedNames.christian;
-              delete parsedNames.christian;
-              namesChanged = true;
-            }
-            if (namesChanged) {
-              localStorage.setItem(STORAGE_KEY_PROFILE_NAMES, JSON.stringify(parsedNames));
-            }
-          }
-        }
       } catch (e) {
-        console.warn('Legacy profile migration notice:', sanitizeErrorMessage(e?.message));
+        console.warn('Profile normalization notice:', sanitizeErrorMessage(e?.message));
       }
     }
 
@@ -3142,7 +3121,7 @@ Return strict raw JSON with:
             let changed = false;
             const migrated = parsed.map(u => {
               const normStudent = normalizeStudentId(u?.studentId);
-              if (u?.studentId !== normStudent || /^unit_(caleb|christian)_/i.test(u?.id || '')) {
+              if (u?.studentId !== normStudent) {
                 changed = true;
               }
               return sanitizeUnitObject(u, normStudent, false);
@@ -3411,8 +3390,7 @@ Return strict raw JSON with:
 
         if (paramUnitId) {
           const normParamUnitId = paramUnitId
-            .replace(/caleb/gi, 'ms')
-            .replace(/christian/gi, 'es');
+            ;
           const found = INITIAL_UNITS.find(u => u.id === normParamUnitId || u.id === paramUnitId);
           if (found && (!hasExplicitStudent || found.studentId === normParamStudent)) {
             this.activeUnitId = found.id;
@@ -3856,7 +3834,7 @@ Return strict raw JSON with:
       if (!part) return;
 
       const student = this.getStudent();
-      const tip = student.id === 'student_ms' ? part.calebDadTip : part.christianDadTip;
+      const tip = student.id === 'student_ms' ? part.msDadTip : part.esDadTip;
 
       const nameEl = document.getElementById('diagram-part-name');
       const roleEl = document.getElementById('diagram-part-role');
