@@ -1,0 +1,92 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidStudentId(sid) {
+      return sid in ['student_es', 'student_ms'];
+    }
+
+    function familyPath(familyCode) {
+      return /databases/$(database)/documents/families/$(familyCode);
+    }
+
+    function isFamilyOwner(familyCode) {
+      return isSignedIn()
+        && exists(familyPath(familyCode))
+        && get(familyPath(familyCode)).data.ownerUid == request.auth.uid;
+    }
+
+    match /families/{familyCode} {
+      // Exact familyCode lookup only for student device pairing (NEVER allow list: if true)
+      allow get: if true;
+
+      // Authenticated parent cross-device familyCode discovery scoped strictly to own ownerUid
+      allow list: if isSignedIn()
+        && resource.data.ownerUid == request.auth.uid;
+
+      // Only authenticated parents may create a family owned by their uid (zero raw PII/secrets)
+      allow create: if isSignedIn()
+        && familyCode.matches('^DAD-[A-Z0-9]{4,8}$')
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.familyCode == familyCode
+        && request.resource.data.salt is string
+        && request.resource.data.students is map
+        && request.resource.data.students.keys().hasOnly(['student_es', 'student_ms'])
+        && !('email' in request.resource.data)
+        && !('emailHash' in request.resource.data)
+        && !('passwordHash' in request.resource.data)
+        && !('childName' in request.resource.data);
+
+      // Only the owning parent may rotate PIN hashes or delete the family
+      allow update: if isSignedIn()
+        && resource.data.ownerUid == request.auth.uid
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.familyCode == resource.data.familyCode
+        && request.resource.data.students is map
+        && request.resource.data.students.keys().hasOnly(['student_es', 'student_ms'])
+        && !('email' in request.resource.data)
+        && !('emailHash' in request.resource.data)
+        && !('passwordHash' in request.resource.data)
+        && !('childName' in request.resource.data);
+
+      allow delete: if isSignedIn()
+        && resource.data.ownerUid == request.auth.uid;
+
+      match /units/{unitId} {
+        // Parent or paired student possessing exact familyCode may read units inside that family
+        allow read: if isFamilyOwner(familyCode)
+          || exists(familyPath(familyCode));
+
+        // Only owning parent may create or delete study units
+        allow create: if isFamilyOwner(familyCode)
+          && isValidStudentId(request.resource.data.studentId)
+          && request.resource.data.id == unitId;
+
+        allow delete: if isFamilyOwner(familyCode);
+
+        // Owning parent has full update rights; paired student devices may ONLY update 'attempts' & 'updatedAt'
+        allow update: if (
+          isFamilyOwner(familyCode)
+          && isValidStudentId(request.resource.data.studentId)
+          && request.resource.data.id == resource.data.id
+        ) || (
+          exists(familyPath(familyCode))
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['attempts', 'updatedAt'])
+          && request.resource.data.attempts is list
+          && request.resource.data.attempts.size() <= 50
+          && (!('attempts' in resource.data) || request.resource.data.attempts.size() >= resource.data.attempts.size())
+          && (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is string)
+        );
+      }
+    }
+
+    // Fail closed on all other collections
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

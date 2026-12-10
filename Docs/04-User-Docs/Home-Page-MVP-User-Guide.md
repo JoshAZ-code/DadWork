@@ -1,7 +1,9 @@
 # DadWork Home Page MVP — User & Testing Guide
 
 - **Live Web App**: [https://joshaz-code.github.io/DadWork/](https://joshaz-code.github.io/DadWork/)
-- **Architecture Reference**: [ADR-003-Public-HomePage-MVP-and-Firebase-Auth-Adapter.md](../02-Architecture/ADR-003-Public-HomePage-MVP-and-Firebase-Auth-Adapter.md)
+- **Architecture References**:
+  - [ADR-003-Public-HomePage-MVP-and-Firebase-Auth-Adapter.md](../02-Architecture/ADR-003-Public-HomePage-MVP-and-Firebase-Auth-Adapter.md)
+  - [ADR-004-Firestore-Sync-and-Security-Rules.md](../02-Architecture/ADR-004-Firestore-Sync-and-Security-Rules.md)
 
 ---
 
@@ -27,7 +29,7 @@ Designed for parents/guardians (18+) to manage the family account, upload homewo
 | **Sign In / Create Account Tabs** | Parents sign in with email/password or create a family account (requires 18+ guardian confirmation, sets optional local child nicknames and 4-digit student PINs). |
 | **⚡ Quick Test Family Button** | 1-click button (`Create Test Parent + Student Accounts`) that seeds a test family (`parent@dadwork.test` / `DadWorkTest123!`, Family Code `DAD-2026`, Elementary PIN `1111`, Middle School PIN `2222`) so you can test both portals immediately. |
 | **Parent Header & Controls** | Shows **Viewing: [Profile] ⇄ Switch**, **Add Homework Packet**, **Settings**, **Family Code** badge, and **Sign Out**. |
-| **Parent Settings (`settings`)** | Lets parents update 4-digit Student PINs, connect **Firebase Auth & Firestore** (public Web config), save a **Google Gemini Vision API Key**, customize local display nicknames, and export/reset profile data. |
+| **Parent Settings (`settings`)** | Shows **Cloud Sync Active** status + **Sync Now** button, lets parents update 4-digit Student PINs (synced to Firestore), save a **Google Gemini Vision API Key**, customize local display nicknames, and export/reset profile data. |
 
 ---
 
@@ -43,7 +45,9 @@ Designed for elementary and middle-school students with strict role isolation.
 
 ---
 
-## 4. Auth Backend Mode (Local Demo vs. Firebase)
+## 4. Auth & Cloud Sync (Firebase + Local Demo Coexistence)
 
-- **Active Today (Local Demo Auth)**: Uses Web Crypto salted SHA-256 hashing (`dadwork_family_account_v1` & `dadwork_auth_session_v1` in `localStorage`) with brute-force throttling so you can test all Parent and Student flows on GitHub Pages right away.
-- **Ready for Firebase**: Once you create a Firebase project (Firebase Auth Email/Password enabled), open **Parent Settings → Firebase Auth & Firestore Config**, paste your public `apiKey` and `projectId`, and Parent Sign In / Sign Up will authenticate live against Firebase Auth.
+- **Zero-Setup Cloud Sync (`firebase-config.js`)**: Public Firebase Web App config is baked into `firebase-config.js`, so every Parent Sign Up / Sign In authenticates against Firebase Auth and syncs family pairing (`families/{familyCode}`), study units (`families/{familyCode}/units/{unitId}`), and quiz attempts across Parent and Student devices automatically.
+- **Cross-Device Student Pairing**: Students on any phone, tablet, or laptop enter their parent's **Family Code** + **4-digit PIN** on the Student Login page to pull only their assigned study units and sync quiz scores back to the Parent Dashboard.
+- **1-Click Local Demo (`DAD-2026`)**: Clicking **Create Test Parent + Student Accounts** still works offline/locally with `DAD-2026` (`1111` / `2222`) without touching Firestore.
+- **Firestore Security Rules (`firestore.rules`)**: Paste the contents of [`firestore.rules`](../../firestore.rules) into **Firebase Console → Firestore Database → Rules** and click **Publish** to enforce owner-scoped writes and student-scoped attempt updates.

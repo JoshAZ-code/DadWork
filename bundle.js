@@ -51,6 +51,8 @@
     return raw
       .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED_KEY]')
       .replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]')
+      .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED_TOKEN]')
+      .replace(/("(?:idToken|refreshToken|id_token|refresh_token)"\s*:\s*")[^"]+(")/gi, '$1[REDACTED]$2')
       .slice(0, 240);
   }
 
@@ -92,6 +94,20 @@
     } catch (e) {}
   }
 
+  function sanitizeAttemptsList(rawAttempts) {
+    if (!Array.isArray(rawAttempts)) return [];
+    return rawAttempts.slice(0, 50).map((att, idx) => ({
+      attemptNumber: Number(att?.attemptNumber) || (idx + 1),
+      timestamp: String(att?.timestamp || new Date().toISOString()),
+      score: Number(att?.score) || 0,
+      total: Number(att?.total) || 1,
+      percentage: Math.min(100, Math.max(0, Number(att?.percentage) || 0)),
+      timeSeconds: Math.max(0, Number(att?.timeSeconds) || 0),
+      pacingVerdict: ['thoughtful', 'tooFast', 'steady'].includes(att?.pacingVerdict) ? att.pacingVerdict : 'steady',
+      dadFeedback: String(att?.dadFeedback || '')
+    }));
+  }
+
   function sanitizeUnitObject(raw, fallbackStudentId = 'student_es', stripMedia = false) {
     if (!raw || typeof raw !== 'object') return null;
     const studentId = normalizeStudentId(raw.studentId || fallbackStudentId);
@@ -126,18 +142,7 @@
         }))
       : [];
 
-    const attempts = Array.isArray(raw.attempts)
-      ? raw.attempts.slice(0, 50).map((att, idx) => ({
-          attemptNumber: Number(att?.attemptNumber) || (idx + 1),
-          timestamp: String(att?.timestamp || new Date().toISOString()),
-          score: Number(att?.score) || 0,
-          total: Number(att?.total) || 1,
-          percentage: Math.min(100, Math.max(0, Number(att?.percentage) || 0)),
-          timeSeconds: Math.max(0, Number(att?.timeSeconds) || 0),
-          pacingVerdict: ['thoughtful', 'tooFast', 'steady'].includes(att?.pacingVerdict) ? att.pacingVerdict : 'steady',
-          dadFeedback: String(att?.dadFeedback || '')
-        }))
-      : [];
+    const attempts = sanitizeAttemptsList(raw.attempts);
 
     let sourcePages = [];
     let sourcePhotoUrl = null;
@@ -211,7 +216,7 @@
   // ==========================================
   const STORAGE_KEY_SESSION = 'dadwork_auth_session_v1';
   const STORAGE_KEY_FAMILY = 'dadwork_family_account_v1';
-  const STORAGE_KEY_FIREBASE = 'dadwork_firebase_config';
+  const STORAGE_KEY_FIREBASE_TOKENS = 'dadwork_firebase_tokens_v1';
   const STORAGE_KEY_THROTTLE = 'dadwork_auth_throttle_v1';
 
   function generateRandomHex(byteLen = 16) {
@@ -298,44 +303,55 @@
   }
 
   const FirebaseAuthAdapter = {
+    _refreshPromise: null,
+
     getConfig() {
+      const cfg = window.DADWORK_FIREBASE_CONFIG;
+      if (!cfg || typeof cfg !== 'object') return null;
+      if (cfg.private_key || cfg.privateKey || cfg.client_email || cfg.private_key_id || cfg.type === 'service_account') {
+        return null;
+      }
+      const apiKey = typeof cfg.apiKey === 'string' ? cfg.apiKey.trim() : '';
+      const projectId = typeof cfg.projectId === 'string' ? cfg.projectId.trim() : '';
+      if (!apiKey || !projectId) return null;
+      if (/REPLACE_ME|^<[^>]+>$/i.test(apiKey) || /REPLACE_ME|^<[^>]+>$/i.test(projectId)) return null;
+      const authDomain = String(cfg.authDomain || `${projectId}.firebaseapp.com`).trim();
+      const appId = String(cfg.appId || '').trim();
+      const rawStrings = [apiKey, projectId, authDomain, appId];
+      if (rawStrings.some(v => /BEGIN\s+(?:RSA\s+)?PRIVATE\s+KEY|"private_key"|"client_email"|"service_account"|gserviceaccount\.com/i.test(v))) {
+        return null;
+      }
+      return { apiKey, authDomain, projectId, appId };
+    },
+
+    getTokens() {
       try {
-        const raw = JSON.parse(localStorage.getItem(STORAGE_KEY_FIREBASE) || 'null');
-        if (raw && typeof raw.apiKey === 'string' && typeof raw.projectId === 'string' && raw.apiKey.trim() && raw.projectId.trim()) {
-          return {
-            apiKey: raw.apiKey.trim(),
-            authDomain: String(raw.authDomain || `${raw.projectId.trim()}.firebaseapp.com`).trim(),
-            projectId: raw.projectId.trim(),
-            appId: String(raw.appId || '').trim()
-          };
+        const raw = JSON.parse(sessionStorage.getItem(STORAGE_KEY_FIREBASE_TOKENS) || 'null');
+        if (raw && typeof raw.idToken === 'string' && typeof raw.refreshToken === 'string' && raw.refreshToken) {
+          return raw;
         }
       } catch (e) {}
       return null;
     },
 
-    saveConfig(cfg) {
-      if (!cfg || !cfg.apiKey || !cfg.projectId) {
-        throw new Error('Firebase Web API Key and Project ID are required.');
-      }
-      if (cfg.private_key || cfg.privateKey || cfg.client_email || cfg.private_key_id || cfg.type === 'service_account') {
-        throw new Error('Security Block: Never paste Firebase Service Account private keys into the browser!');
-      }
-      const rawStrings = [cfg.apiKey, cfg.projectId, cfg.authDomain, cfg.appId].map(v => String(v || ''));
-      if (rawStrings.some(v => /BEGIN\s+(?:RSA\s+)?PRIVATE\s+KEY|"private_key"|"client_email"|"service_account"|gserviceaccount\.com/i.test(v))) {
-        throw new Error('Security Block: Detected service account or private key material. Only paste public Firebase Web App config.');
-      }
-      const clean = {
-        apiKey: String(cfg.apiKey).trim(),
-        authDomain: String(cfg.authDomain || `${String(cfg.projectId).trim()}.firebaseapp.com`).trim(),
-        projectId: String(cfg.projectId).trim(),
-        appId: String(cfg.appId || '').trim()
+    saveTokens({ uid, idToken, refreshToken, expiresIn }) {
+      const ttlMs = (Number(expiresIn) || 3600) * 1000;
+      const tokens = {
+        uid: String(uid || ''),
+        idToken: String(idToken || ''),
+        refreshToken: String(refreshToken || ''),
+        expiresAt: Date.now() + ttlMs - 60000
       };
-      localStorage.setItem(STORAGE_KEY_FIREBASE, JSON.stringify(clean));
-      return clean;
+      try {
+        sessionStorage.setItem(STORAGE_KEY_FIREBASE_TOKENS, JSON.stringify(tokens));
+      } catch (e) {}
+      return tokens;
     },
 
-    clearConfig() {
-      localStorage.removeItem(STORAGE_KEY_FIREBASE);
+    clearTokens() {
+      try {
+        sessionStorage.removeItem(STORAGE_KEY_FIREBASE_TOKENS);
+      } catch (e) {}
     },
 
     async signUpParent(email, password) {
@@ -348,7 +364,19 @@
       });
       const data = await res.json();
       if (!res.ok) throw new Error(sanitizeErrorMessage(data?.error?.message || 'Firebase Sign Up failed.'));
-      return { uid: data.localId, email: data.email || email, idToken: data.idToken };
+      this.saveTokens({
+        uid: data.localId,
+        idToken: data.idToken,
+        refreshToken: data.refreshToken,
+        expiresIn: data.expiresIn
+      });
+      return {
+        uid: data.localId,
+        email: data.email || email,
+        idToken: data.idToken,
+        refreshToken: data.refreshToken,
+        expiresIn: data.expiresIn
+      };
     },
 
     async signInParent(email, password) {
@@ -361,7 +389,378 @@
       });
       const data = await res.json();
       if (!res.ok) throw new Error(sanitizeErrorMessage(data?.error?.message || 'Firebase Sign In failed.'));
-      return { uid: data.localId, email: data.email || email, idToken: data.idToken };
+      this.saveTokens({
+        uid: data.localId,
+        idToken: data.idToken,
+        refreshToken: data.refreshToken,
+        expiresIn: data.expiresIn
+      });
+      return {
+        uid: data.localId,
+        email: data.email || email,
+        idToken: data.idToken,
+        refreshToken: data.refreshToken,
+        expiresIn: data.expiresIn
+      };
+    },
+
+    async refreshIdToken() {
+      if (this._refreshPromise) return this._refreshPromise;
+      this._refreshPromise = (async () => {
+        const cfg = this.getConfig();
+        const tokens = this.getTokens();
+        if (!cfg || !tokens?.refreshToken) {
+          throw new Error('Parent session expired. Please sign in again.');
+        }
+        const body = `grant_type=refresh_token&refresh_token=${encodeURIComponent(tokens.refreshToken)}`;
+        const res = await fetch(`https://securetoken.googleapis.com/v1/token?key=${encodeURIComponent(cfg.apiKey)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.id_token) {
+          if (res.status === 400 || res.status === 401) {
+            this.clearTokens();
+            localStorage.removeItem(STORAGE_KEY_SESSION);
+          }
+          throw new Error('Parent session expired. Please sign in again.');
+        }
+        const updated = this.saveTokens({
+          uid: data.user_id || tokens.uid,
+          idToken: data.id_token,
+          refreshToken: data.refresh_token || tokens.refreshToken,
+          expiresIn: data.expires_in
+        });
+        return updated.idToken;
+      })();
+      try {
+        return await this._refreshPromise;
+      } finally {
+        this._refreshPromise = null;
+      }
+    },
+
+    async getValidIdToken() {
+      const tokens = this.getTokens();
+      if (!tokens) throw new Error('Parent session expired. Please sign in again.');
+      if (tokens.idToken && Date.now() < Number(tokens.expiresAt || 0)) {
+        return tokens.idToken;
+      }
+      return this.refreshIdToken();
+    }
+  };
+
+  const FirestoreSyncClient = {
+    getBaseUrl(cfg) {
+      return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/(default)/documents`;
+    },
+
+    toFirestoreValue(val) {
+      if (val === null || val === undefined) return { nullValue: null };
+      if (typeof val === 'boolean') return { booleanValue: val };
+      if (typeof val === 'number') {
+        if (!Number.isFinite(val)) return { nullValue: null };
+        if (Number.isInteger(val) && Math.abs(val) <= 9007199254740991) {
+          return { integerValue: String(val) };
+        }
+        return { doubleValue: val };
+      }
+      if (typeof val === 'string') return { stringValue: val };
+      if (Array.isArray(val)) {
+        return { arrayValue: { values: val.map(item => this.toFirestoreValue(item)) } };
+      }
+      if (typeof val === 'object') {
+        return { mapValue: { fields: this.toFirestoreFields(val) } };
+      }
+      return { stringValue: String(val) };
+    },
+
+    toFirestoreFields(obj) {
+      const fields = {};
+      if (!obj || typeof obj !== 'object') return fields;
+      Object.keys(obj).forEach((k) => {
+        if (obj[k] !== undefined) {
+          fields[k] = this.toFirestoreValue(obj[k]);
+        }
+      });
+      return fields;
+    },
+
+    fromFirestoreValue(field) {
+      if (!field || typeof field !== 'object') return null;
+      if ('nullValue' in field) return null;
+      if ('booleanValue' in field) return !!field.booleanValue;
+      if ('integerValue' in field) return Number(field.integerValue);
+      if ('doubleValue' in field) return Number(field.doubleValue);
+      if ('stringValue' in field) return String(field.stringValue);
+      if ('timestampValue' in field) return String(field.timestampValue);
+      if ('arrayValue' in field) {
+        const vals = Array.isArray(field.arrayValue?.values) ? field.arrayValue.values : [];
+        return vals.map(v => this.fromFirestoreValue(v));
+      }
+      if ('mapValue' in field) {
+        const out = {};
+        const f = field.mapValue?.fields || {};
+        Object.keys(f).forEach((k) => {
+          out[k] = this.fromFirestoreValue(f[k]);
+        });
+        return out;
+      }
+      return null;
+    },
+
+    fromFirestoreDoc(doc) {
+      if (!doc || !doc.fields) return null;
+      const out = {};
+      Object.keys(doc.fields).forEach((k) => {
+        out[k] = this.fromFirestoreValue(doc.fields[k]);
+      });
+      if (!out.id && typeof doc.name === 'string') {
+        out.id = doc.name.split('/').pop();
+      }
+      return out;
+    },
+
+    async request(path, options = {}, idToken = null) {
+      const cfg = FirebaseAuthAdapter.getConfig();
+      if (!cfg) throw new Error('Firebase config unavailable.');
+      const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+      if (idToken) {
+        headers['Authorization'] = `Bearer ${idToken}`;
+      } else {
+        headers['X-Goog-Api-Key'] = cfg.apiKey;
+      }
+      const url = `${this.getBaseUrl(cfg)}${path}`;
+      const res = await fetch(url, { ...options, headers });
+      return res;
+    },
+
+    prepareUnitForFirestore(unit) {
+      const normStudent = normalizeStudentId(unit?.studentId);
+      let prepared = sanitizeUnitObject(unit, normStudent, false);
+      if (!prepared) return null;
+      try {
+        const byteLen = new TextEncoder().encode(JSON.stringify(prepared)).length;
+        if (byteLen > 204800) {
+          prepared = sanitizeUnitObject(unit, normStudent, true);
+        }
+      } catch (e) {
+        prepared = sanitizeUnitObject(unit, normStudent, true);
+      }
+      if (!prepared) return null;
+      prepared.updatedAt = new Date().toISOString();
+      return prepared;
+    },
+
+    async getFamily(familyCode) {
+      const cleanCode = String(familyCode || '').trim().toUpperCase();
+      if (!/^DAD-[A-Z0-9]{4,8}$/.test(cleanCode)) return null;
+      const res = await this.request(`/families/${encodeURIComponent(cleanCode)}`, { method: 'GET' });
+      if (res.status === 404) return null;
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(sanitizeErrorMessage(data?.error?.message || 'Failed to look up Family Code.'));
+      return this.fromFirestoreDoc(data);
+    },
+
+    async findFamilyByOwnerUid(uid, idToken) {
+      if (!uid || !idToken) return null;
+      const res = await this.request(':runQuery', {
+        method: 'POST',
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: 'families' }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath: 'ownerUid' },
+                op: 'EQUAL',
+                value: { stringValue: String(uid) }
+              }
+            },
+            limit: 1
+          }
+        })
+      }, idToken);
+      const rows = await res.json().catch(() => []);
+      if (!res.ok) throw new Error(sanitizeErrorMessage(rows?.error?.message || 'Failed to query family record.'));
+      if (!Array.isArray(rows)) return null;
+      const hit = rows.find(r => r && r.document);
+      return hit ? this.fromFirestoreDoc(hit.document) : null;
+    },
+
+    async createFamily(familyDoc, idToken) {
+      const res = await this.request(
+        `/families/${encodeURIComponent(familyDoc.familyCode)}?currentDocument.exists=false`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ fields: this.toFirestoreFields(familyDoc) })
+        },
+        idToken
+      );
+      if (res.status === 409) {
+        const err = new Error('Family code collision');
+        err.status = 409;
+        throw err;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(sanitizeErrorMessage(data?.error?.message || 'Failed to create cloud family record.'));
+      return this.fromFirestoreDoc(data);
+    },
+
+    async updateFamilyStudents(familyCode, students, idToken) {
+      const res = await this.request(
+        `/families/${encodeURIComponent(familyCode)}?updateMask.fieldPaths=students&updateMask.fieldPaths=updatedAt`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({
+            fields: this.toFirestoreFields({
+              students,
+              updatedAt: new Date().toISOString()
+            })
+          })
+        },
+        idToken
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(sanitizeErrorMessage(data?.error?.message || 'Failed to update student PINs in cloud.'));
+      return true;
+    },
+
+    async fetchAllUnits(familyCode, idToken) {
+      const res = await this.request(
+        `/families/${encodeURIComponent(familyCode)}/units?pageSize=100`,
+        { method: 'GET' },
+        idToken
+      );
+      if (res.status === 404) return [];
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(sanitizeErrorMessage(data?.error?.message || 'Failed to fetch family units.'));
+      const docs = Array.isArray(data.documents) ? data.documents : [];
+      return docs
+        .map(d => this.fromFirestoreDoc(d))
+        .filter(Boolean)
+        .map(u => sanitizeUnitObject(u, normalizeStudentId(u.studentId), false))
+        .filter(Boolean);
+    },
+
+    async fetchUnitsForStudent(familyCode, studentId) {
+      const normId = normalizeStudentId(studentId);
+      const res = await this.request(
+        `/families/${encodeURIComponent(familyCode)}:runQuery`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            structuredQuery: {
+              from: [{ collectionId: 'units' }],
+              where: {
+                fieldFilter: {
+                  field: { fieldPath: 'studentId' },
+                  op: 'EQUAL',
+                  value: { stringValue: normId }
+                }
+              },
+              limit: 100
+            }
+          })
+        }
+      );
+      if (res.status === 404) return [];
+      const rows = await res.json().catch(() => []);
+      if (!res.ok) throw new Error(sanitizeErrorMessage(rows?.error?.message || 'Failed to fetch student units.'));
+      if (!Array.isArray(rows)) return [];
+      return rows
+        .filter(r => r && r.document)
+        .map(r => this.fromFirestoreDoc(r.document))
+        .filter(Boolean)
+        .map(u => sanitizeUnitObject(u, normId, false))
+        .filter(u => u && u.studentId === normId);
+    },
+
+    async upsertUnit(familyCode, unit, idToken) {
+      const prepared = this.prepareUnitForFirestore(unit);
+      if (!prepared) return null;
+      const res = await this.request(
+        `/families/${encodeURIComponent(familyCode)}/units/${encodeURIComponent(prepared.id)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ fields: this.toFirestoreFields(prepared) })
+        },
+        idToken
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(sanitizeErrorMessage(data?.error?.message || 'Failed to save unit to cloud.'));
+      return this.fromFirestoreDoc(data);
+    },
+
+    async deleteUnit(familyCode, unitId, idToken) {
+      const res = await this.request(
+        `/families/${encodeURIComponent(familyCode)}/units/${encodeURIComponent(unitId)}`,
+        { method: 'DELETE' },
+        idToken
+      );
+      if (res.status === 404) return true;
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(sanitizeErrorMessage(data?.error?.message || 'Failed to delete unit from cloud.'));
+      }
+      return true;
+    },
+
+    mergeAttempts(localAttempts, remoteAttempts) {
+      const combined = [];
+      const seen = new Set();
+      [...sanitizeAttemptsList(remoteAttempts), ...sanitizeAttemptsList(localAttempts)]
+        .forEach((att) => {
+          if (!att || typeof att !== 'object') return;
+          const key = `${att.timestamp || ''}|${att.attemptNumber ?? ''}|${att.score ?? ''}`;
+          if (seen.has(key)) return;
+          seen.add(key);
+          combined.push(att);
+        });
+      combined.sort((a, b) => {
+        const ta = Date.parse(a.timestamp || '') || 0;
+        const tb = Date.parse(b.timestamp || '') || 0;
+        if (ta !== tb) return ta - tb;
+        return Number(a.attemptNumber || 0) - Number(b.attemptNumber || 0);
+      });
+      return combined.slice(-50);
+    },
+
+    async syncUnitAttempts(familyCode, unit, idToken = null) {
+      if (!familyCode || !unit?.id) return { ok: false, skipped: true };
+      const getRes = await this.request(
+        `/families/${encodeURIComponent(familyCode)}/units/${encodeURIComponent(unit.id)}`,
+        { method: 'GET' },
+        idToken
+      );
+      if (getRes.status === 404) return { ok: false, skipped: true };
+      let remoteAttempts = [];
+      if (getRes.ok) {
+        const rawRemoteDoc = this.fromFirestoreDoc(await getRes.json().catch(() => ({})));
+        const sanitizedRemote = rawRemoteDoc
+          ? sanitizeUnitObject(rawRemoteDoc, normalizeStudentId(rawRemoteDoc.studentId || unit.studentId), true)
+          : null;
+        remoteAttempts = Array.isArray(sanitizedRemote?.attempts) ? sanitizedRemote.attempts : [];
+      }
+      const mergedAttempts = this.mergeAttempts(unit.attempts, remoteAttempts);
+      const patchRes = await this.request(
+        `/families/${encodeURIComponent(familyCode)}/units/${encodeURIComponent(unit.id)}?updateMask.fieldPaths=attempts&updateMask.fieldPaths=updatedAt`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({
+            fields: this.toFirestoreFields({
+              attempts: mergedAttempts,
+              updatedAt: new Date().toISOString()
+            })
+          })
+        },
+        idToken
+      );
+      if (!patchRes.ok) {
+        const data = await patchRes.json().catch(() => ({}));
+        throw new Error(sanitizeErrorMessage(data?.error?.message || 'Failed to sync quiz attempt.'));
+      }
+      return { ok: true, attempts: mergedAttempts };
     }
   };
 
@@ -394,44 +793,78 @@
       }
 
       const salt = generateRandomHex(16);
-      const emailHash = await sha256SaltedHex(salt, cleanEmail);
-      const passwordHash = await sha256SaltedHex(salt, password);
       const esPinHash = await sha256SaltedHex(salt, cleanEsPin);
       const msPinHash = await sha256SaltedHex(salt, cleanMsPin);
-      const familyCode = generateFamilyCode();
+      let familyCode = generateFamilyCode();
 
       const fbConfig = FirebaseAuthAdapter.getConfig();
       let provider = 'local';
+      let uid = '';
+      const nowIso = new Date().toISOString();
+      const studentsMap = {
+        student_es: { pinHash: esPinHash, gradeBand: 'Elementary School' },
+        student_ms: { pinHash: msPinHash, gradeBand: 'Middle School' }
+      };
+
       if (fbConfig) {
-        await FirebaseAuthAdapter.signUpParent(cleanEmail, password);
+        const fbRes = await FirebaseAuthAdapter.signUpParent(cleanEmail, password);
         provider = 'firebase';
+        uid = fbRes.uid || '';
+        let created = false;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            await FirestoreSyncClient.createFamily({
+              ownerUid: uid,
+              familyCode,
+              salt,
+              emailMasked: maskEmail(cleanEmail),
+              students: studentsMap,
+              createdAt: nowIso,
+              updatedAt: nowIso
+            }, fbRes.idToken);
+            created = true;
+            break;
+          } catch (err) {
+            if (err?.status === 409 && attempt < 2) {
+              familyCode = generateFamilyCode();
+              continue;
+            }
+            throw err;
+          }
+        }
+        if (created) {
+          await Promise.allSettled(
+            INITIAL_UNITS.map(u => FirestoreSyncClient.upsertUnit(familyCode, u, fbRes.idToken))
+          );
+        }
       }
 
       const family = {
         familyCode,
         salt,
-        emailHash,
         emailMasked: maskEmail(cleanEmail),
-        passwordHash,
         provider,
-        students: {
-          student_es: { pinHash: esPinHash, gradeBand: 'Elementary School' },
-          student_ms: { pinHash: msPinHash, gradeBand: 'Middle School' }
-        },
-        createdAt: new Date().toISOString()
+        students: studentsMap,
+        createdAt: nowIso
       };
+      if (provider === 'local') {
+        family.emailHash = await sha256SaltedHex(salt, cleanEmail);
+        family.passwordHash = await sha256SaltedHex(salt, password);
+      }
       this.saveFamilyAccount(family);
 
       if (esName && esName.trim()) setProfileDisplayName('student_es', esName.trim());
       if (msName && msName.trim()) setProfileDisplayName('student_ms', msName.trim());
 
       const session = {
+        version: 1,
         role: 'parent',
         studentId: 'student_es',
         familyCode,
         provider,
+        uid,
         emailMasked: family.emailMasked,
-        createdAt: new Date().toISOString()
+        createdAt: nowIso
       };
       localStorage.setItem(STORAGE_KEY_SESSION, JSON.stringify(session));
       return session;
@@ -445,20 +878,71 @@
       }
 
       const fbConfig = FirebaseAuthAdapter.getConfig();
-      const family = this.getFamilyAccount();
+      const localFamily = this.getFamilyAccount();
 
       if (fbConfig) {
         try {
           const fbRes = await FirebaseAuthAdapter.signInParent(cleanEmail, password);
           clearAuthFailure('parent');
-          const familyCode = family?.familyCode || generateFamilyCode();
+          let remoteFamily = await FirestoreSyncClient.findFamilyByOwnerUid(fbRes.uid, fbRes.idToken).catch(() => null);
+          const nowIso = new Date().toISOString();
+
+          if (!remoteFamily) {
+            const salt = localFamily?.salt || generateRandomHex(16);
+            const studentsMap = localFamily?.students || {
+              student_es: { pinHash: await sha256SaltedHex(salt, '1111'), gradeBand: 'Elementary School' },
+              student_ms: { pinHash: await sha256SaltedHex(salt, '2222'), gradeBand: 'Middle School' }
+            };
+            let familyCode = (localFamily?.familyCode && /^DAD-[A-Z0-9]{4,8}$/.test(localFamily.familyCode) && localFamily.familyCode !== 'DAD-2026')
+              ? localFamily.familyCode
+              : generateFamilyCode();
+
+            for (let attempt = 0; attempt < 3; attempt++) {
+              try {
+                remoteFamily = await FirestoreSyncClient.createFamily({
+                  ownerUid: fbRes.uid,
+                  familyCode,
+                  salt,
+                  emailMasked: maskEmail(fbRes.email),
+                  students: studentsMap,
+                  createdAt: nowIso,
+                  updatedAt: nowIso
+                }, fbRes.idToken);
+                await Promise.allSettled(
+                  INITIAL_UNITS.map(u => FirestoreSyncClient.upsertUnit(familyCode, u, fbRes.idToken))
+                );
+                break;
+              } catch (err) {
+                if (err?.status === 409 && attempt < 2) {
+                  familyCode = generateFamilyCode();
+                  continue;
+                }
+                throw err;
+              }
+            }
+          }
+
+          const familyCode = remoteFamily?.familyCode || localFamily?.familyCode || generateFamilyCode();
+          if (remoteFamily) {
+            this.saveFamilyAccount({
+              familyCode,
+              salt: remoteFamily.salt,
+              emailMasked: remoteFamily.emailMasked || maskEmail(fbRes.email),
+              provider: 'firebase',
+              students: remoteFamily.students,
+              createdAt: remoteFamily.createdAt || nowIso
+            });
+          }
+
           const session = {
+            version: 1,
             role: 'parent',
             studentId: 'student_es',
             familyCode,
             provider: 'firebase',
+            uid: fbRes.uid || '',
             emailMasked: maskEmail(fbRes.email),
-            createdAt: new Date().toISOString()
+            createdAt: nowIso
           };
           localStorage.setItem(STORAGE_KEY_SESSION, JSON.stringify(session));
           return session;
@@ -468,24 +952,26 @@
         }
       }
 
-      if (!family) {
+      if (!localFamily) {
         throw new Error('No parent account found on this device yet. Create an account or click "Create Test Family Accounts".');
       }
 
-      const emailHash = await sha256SaltedHex(family.salt, cleanEmail);
-      const passwordHash = await sha256SaltedHex(family.salt, password);
-      if (!constantTimeEqual(emailHash, family.emailHash) || !constantTimeEqual(passwordHash, family.passwordHash)) {
+      const emailHash = await sha256SaltedHex(localFamily.salt, cleanEmail);
+      const passwordHash = await sha256SaltedHex(localFamily.salt, password);
+      if (!constantTimeEqual(emailHash, localFamily.emailHash) || !constantTimeEqual(passwordHash, localFamily.passwordHash)) {
         recordAuthFailure('parent');
         throw new Error('Invalid parent email or password.');
       }
 
       clearAuthFailure('parent');
       const session = {
+        version: 1,
         role: 'parent',
         studentId: 'student_es',
-        familyCode: family.familyCode,
+        familyCode: localFamily.familyCode,
         provider: 'local',
-        emailMasked: family.emailMasked,
+        uid: '',
+        emailMasked: localFamily.emailMasked,
         createdAt: new Date().toISOString()
       };
       localStorage.setItem(STORAGE_KEY_SESSION, JSON.stringify(session));
@@ -497,14 +983,47 @@
       const normId = normalizeStudentId(studentId);
       const cleanCode = String(familyCode || '').trim().toUpperCase();
       const cleanPin = String(pin || '').trim();
-      if (!cleanCode || !/^\d{4}$/.test(cleanPin)) {
-        throw new Error('Enter your Family Code and 4-digit PIN.');
+      if (!/^DAD-[A-Z0-9]{4,8}$/.test(cleanCode) || !/^\d{4}$/.test(cleanPin)) {
+        throw new Error('Enter a valid Family Code (e.g. DAD-XXXX) and 4-digit PIN.');
       }
 
-      const family = this.getFamilyAccount();
+      const localFamily = this.getFamilyAccount();
+      const isLocalDemo = localFamily && localFamily.provider === 'local' && localFamily.familyCode === cleanCode;
+      const fbConfig = FirebaseAuthAdapter.getConfig();
+
+      let family = null;
+      let provider = 'local';
+
+      if (isLocalDemo) {
+        family = localFamily;
+        provider = 'local';
+      } else if (fbConfig) {
+        try {
+          const remoteFamily = await FirestoreSyncClient.getFamily(cleanCode);
+          if (remoteFamily) {
+            family = remoteFamily;
+            provider = 'firebase';
+          }
+        } catch (err) {
+          if (localFamily && localFamily.familyCode === cleanCode) {
+            family = localFamily;
+            provider = localFamily.provider || 'firebase';
+          } else {
+            throw err;
+          }
+        }
+        if (!family && localFamily && localFamily.familyCode === cleanCode && localFamily.provider === 'local') {
+          family = localFamily;
+          provider = 'local';
+        }
+      } else if (localFamily && localFamily.familyCode === cleanCode) {
+        family = localFamily;
+        provider = localFamily.provider || 'local';
+      }
+
       if (!family || family.familyCode !== cleanCode) {
         recordAuthFailure('student');
-        throw new Error('Family Code not recognized on this device. Ask your parent to sign in or create test accounts first.');
+        throw new Error('Family Code not found. Check the code with your parent and try again.');
       }
 
       const stu = family.students?.[normId];
@@ -520,11 +1039,24 @@
       }
 
       clearAuthFailure('student');
+      if (provider === 'firebase') {
+        this.saveFamilyAccount({
+          familyCode: family.familyCode,
+          salt: family.salt,
+          emailMasked: family.emailMasked || '',
+          provider: 'firebase',
+          students: family.students,
+          createdAt: family.createdAt || new Date().toISOString()
+        });
+      }
+
       const session = {
+        version: 1,
         role: 'student',
         studentId: normId,
         familyCode: family.familyCode,
-        provider: family.provider || 'local',
+        provider,
+        uid: '',
         createdAt: new Date().toISOString()
       };
       localStorage.setItem(STORAGE_KEY_SESSION, JSON.stringify(session));
@@ -557,10 +1089,12 @@
       setProfileDisplayName('student_ms', 'Middle School Test');
 
       const session = {
+        version: 1,
         role: 'parent',
         studentId: 'student_es',
         familyCode,
         provider: 'local',
+        uid: '',
         emailMasked: family.emailMasked,
         createdAt: new Date().toISOString()
       };
@@ -579,6 +1113,12 @@
       family.students[normId] = family.students[normId] || { gradeBand: normId === 'student_ms' ? 'Middle School' : 'Elementary School' };
       family.students[normId].pinHash = await sha256SaltedHex(family.salt, cleanPin);
       this.saveFamilyAccount(family);
+
+      const session = DadWorkAuth.getSession();
+      if (FirebaseAuthAdapter.getConfig() && session?.provider === 'firebase' && session.role === 'parent') {
+        const idToken = await FirebaseAuthAdapter.getValidIdToken();
+        await FirestoreSyncClient.updateFamilyStudents(family.familyCode, family.students, idToken);
+      }
       return true;
     }
   };
@@ -591,11 +1131,20 @@
       try {
         const raw = JSON.parse(localStorage.getItem(STORAGE_KEY_SESSION) || 'null');
         if (raw && (raw.role === 'parent' || raw.role === 'student')) {
+          const provider = raw.provider === 'firebase' ? 'firebase' : 'local';
+          if (provider === 'firebase' && raw.role === 'parent') {
+            const tokens = FirebaseAuthAdapter.getTokens();
+            if (!tokens?.refreshToken) {
+              return null;
+            }
+          }
           return {
+            version: 1,
             role: raw.role,
             studentId: normalizeStudentId(raw.studentId),
             familyCode: String(raw.familyCode || ''),
-            provider: raw.provider === 'firebase' ? 'firebase' : 'local',
+            provider,
+            uid: String(raw.uid || ''),
             emailMasked: String(raw.emailMasked || ''),
             createdAt: String(raw.createdAt || '')
           };
@@ -619,6 +1168,7 @@
     updateStudentPin: (studentId, pin) => LocalDemoAuthProvider.updateStudentPin(studentId, pin),
     signOut() {
       localStorage.removeItem(STORAGE_KEY_SESSION);
+      FirebaseAuthAdapter.clearTokens();
     }
   };
 
@@ -1421,11 +1971,11 @@
                   <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div class="flex items-center gap-3">
                       <div class="w-10 h-10 rounded-full flex items-center justify-center font-black text-sm ${att.percentage >= 80 ? 'bg-emerald-100 text-emerald-700' : att.percentage >= 60 ? 'bg-amber-100 text-amber-800' : 'bg-rose-100 text-rose-700'}">
-                        #${att.attemptNumber || attemptIdx}
+                        #${Number(att.attemptNumber) || attemptIdx}
                       </div>
                       <div>
                         <div class="flex items-center gap-2">
-                          <span class="font-bold text-slate-900">Attempt #${att.attemptNumber || attemptIdx}</span>
+                          <span class="font-bold text-slate-900">Attempt #${Number(att.attemptNumber) || attemptIdx}</span>
                           ${isLatest ? '<span class="text-[10px] uppercase font-black bg-indigo-600 text-white px-2 py-0.5 rounded-full">Most Recent</span>' : ''}
                           ${isBest ? '<span class="text-[10px] uppercase font-black bg-amber-500 text-white px-2 py-0.5 rounded-full">Top Score 🏆</span>' : ''}
                         </div>
@@ -1440,10 +1990,10 @@
                     <div class="flex items-center gap-4">
                       <div class="text-right">
                         <div class="text-xl font-black ${att.percentage >= 80 ? 'text-emerald-600' : att.percentage >= 60 ? 'text-amber-600' : 'text-rose-600'}">
-                          ${att.percentage}%
+                          ${Number(att.percentage) || 0}%
                         </div>
                         <div class="text-xs text-slate-500 font-medium">
-                          ${att.score} of ${att.total} correct
+                          ${Number(att.score) || 0} of ${Number(att.total) || 0} correct
                         </div>
                       </div>
                       <div class="px-2.5 py-1 rounded-lg text-xs font-semibold ${att.pacingVerdict === 'thoughtful' ? 'bg-emerald-100 text-emerald-800' : att.pacingVerdict === 'tooFast' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-700'}">
@@ -1547,10 +2097,10 @@
               <circle cx="${p.x}" cy="${p.y}" r="5" fill="${nodeColor}" stroke="#ffffff" stroke-width="2" />
               <rect x="${p.x - 22}" y="${labelY - 10}" width="44" height="18" rx="6" fill="#1e293b" />
               <text x="${p.x}" y="${labelY + 2}" fill="#ffffff" font-size="10" font-weight="bold" text-anchor="middle">
-                ${p.percentage}%
+                ${Number(p.percentage) || 0}%
               </text>
               <text x="${p.x}" y="${paddingTop + chartHeight + 16}" fill="#334155" font-size="11" font-weight="bold" text-anchor="middle">
-                Attempt #${p.attemptNumber || (i + 1)}
+                Attempt #${Number(p.attemptNumber) || (i + 1)}
               </text>
               <text x="${p.x}" y="${paddingTop + chartHeight + 28}" fill="#64748b" font-size="9" text-anchor="middle">
                 ⏱️ ${formatSeconds(p.timeSeconds)}
@@ -3532,6 +4082,7 @@ Return strict raw JSON with:
       this.units = this.loadUnits();
       this.scratchpadCtx = null;
       this._delegatedBound = false;
+      this.syncStatus = 'idle';
 
       this.checkForSharedUrlUnit();
       this.init();
@@ -3599,6 +4150,68 @@ Return strict raw JSON with:
       }
     }
 
+    mergeRemoteUnits(remoteUnits, { studentOnlyId = null } = {}) {
+      const localById = new Map((this.units || []).map(u => [u.id, u]));
+      const merged = (remoteUnits || [])
+        .filter(u => !studentOnlyId || u.studentId === studentOnlyId)
+        .map((remoteUnit) => {
+          const rawLocal = localById.get(remoteUnit.id);
+          const localUnit = rawLocal && rawLocal.studentId === remoteUnit.studentId ? rawLocal : null;
+          const mergedAttempts = FirestoreSyncClient.mergeAttempts(localUnit?.attempts, remoteUnit.attempts);
+          const preservePages = (!remoteUnit.sourcePages || remoteUnit.sourcePages.length === 0) && localUnit?.sourcePages?.length > 0;
+          return {
+            ...remoteUnit,
+            attempts: mergedAttempts,
+            sourcePages: preservePages ? localUnit.sourcePages : remoteUnit.sourcePages,
+            sourcePhotoUrl: (!remoteUnit.sourcePhotoUrl && localUnit?.sourcePhotoUrl) ? localUnit.sourcePhotoUrl : remoteUnit.sourcePhotoUrl
+          };
+        });
+      if (studentOnlyId) {
+        this.units = merged;
+      } else if (merged.length > 0) {
+        this.units = merged;
+      }
+      this.saveUnits();
+    }
+
+    async syncWithCloud({ silent = false } = {}) {
+      if (!this.session || this.session.provider !== 'firebase' || !this.session.familyCode) return;
+      this.syncStatus = 'syncing';
+      if (!silent && this.currentView === 'settings') this.renderCurrentView();
+      try {
+        if (this.session.role === 'parent') {
+          const idToken = await FirebaseAuthAdapter.getValidIdToken();
+          const remoteUnits = await FirestoreSyncClient.fetchAllUnits(this.session.familyCode, idToken);
+          if (remoteUnits.length === 0 && this.units.length > 0) {
+            await Promise.allSettled(
+              this.units.map(u => FirestoreSyncClient.upsertUnit(this.session.familyCode, u, idToken))
+            );
+          } else {
+            this.mergeRemoteUnits(remoteUnits);
+          }
+        } else if (this.session.role === 'student') {
+          const normId = normalizeStudentId(this.session.studentId);
+          const remoteUnits = await FirestoreSyncClient.fetchUnitsForStudent(this.session.familyCode, normId);
+          this.mergeRemoteUnits(remoteUnits, { studentOnlyId: normId });
+        }
+        this.syncStatus = 'synced';
+        if (this.currentView !== 'quiz') {
+          this.renderHeader();
+          this.renderCurrentView();
+        }
+        if (!silent) {
+          alert('Cloud Sync complete! Units and quiz progress are up to date.');
+        }
+      } catch (err) {
+        this.syncStatus = 'offline';
+        console.warn('Cloud sync notice:', sanitizeErrorMessage(err?.message));
+        if (!silent) {
+          alert(`Cloud sync paused: ${sanitizeErrorMessage(err?.message)}`);
+          this.renderCurrentView();
+        }
+      }
+    }
+
     getStudent() {
       if (!this.session && this.isSamplePreview) {
         const base = STUDENTS[this.currentStudentId] || STUDENTS.student_es;
@@ -3635,6 +4248,9 @@ Return strict raw JSON with:
       this.bindDelegatedEvents();
       this.renderHeader();
       this.renderCurrentView();
+      if (this.session?.provider === 'firebase') {
+        this.syncWithCloud({ silent: true });
+      }
     }
 
     bindDelegatedEvents() {
@@ -3810,11 +4426,8 @@ Return strict raw JSON with:
           case 'save-student-pins':
             this.handleSaveStudentPins();
             break;
-          case 'save-firebase-config':
-            this.handleSaveFirebaseConfig();
-            break;
-          case 'clear-firebase-config':
-            this.handleClearFirebaseConfig();
+          case 'sync-now':
+            this.syncWithCloud({ silent: false });
             break;
         }
       });
@@ -4446,8 +5059,10 @@ Return strict raw JSON with:
             </form>
 
             ${!summary.familyCode ? `
-              <div class="p-3 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 text-center">
-                No family account on this device yet. Have a parent sign up (or create test accounts) first!
+              <div class="p-3 rounded-xl ${summary.provider === 'firebase' ? 'bg-emerald-50 border-emerald-200 text-emerald-900' : 'bg-amber-50 border-amber-200 text-amber-900'} border text-[11px] text-center">
+                ${summary.provider === 'firebase'
+                  ? '☁️ Cloud Sync Active — Enter the Family Code and 4-digit PIN from your parent to load your study units on this device.'
+                  : 'No family account on this device yet. Have a parent sign up (or create test accounts) first!'}
               </div>
             ` : ''}
           </div>
@@ -4462,6 +5077,9 @@ Return strict raw JSON with:
         const password = document.getElementById('parent-signin-password')?.value || '';
         this.session = await DadWorkAuth.signInParent({ email, password });
         this.currentStudentId = normalizeStudentId(localStorage.getItem(STORAGE_KEY_STUDENT) || 'student_es');
+        if (this.session?.provider === 'firebase') {
+          await this.syncWithCloud({ silent: true });
+        }
         this.navigate('dashboard');
       } catch (err) {
         if (errBox) {
@@ -4484,6 +5102,9 @@ Return strict raw JSON with:
         this.session = await DadWorkAuth.signUpParent({ email, password, confirmAdult, esName, msName, esPin, msPin });
         this.currentStudentId = 'student_es';
         localStorage.setItem(STORAGE_KEY_STUDENT, this.currentStudentId);
+        if (this.session?.provider === 'firebase') {
+          this.syncStatus = 'synced';
+        }
         this.navigate('dashboard');
       } catch (err) {
         if (errBox) {
@@ -4502,6 +5123,9 @@ Return strict raw JSON with:
         this.session = await DadWorkAuth.signInStudent({ familyCode, studentId, pin });
         this.currentStudentId = this.session.studentId;
         localStorage.setItem(STORAGE_KEY_STUDENT, this.currentStudentId);
+        if (this.session?.provider === 'firebase') {
+          await this.syncWithCloud({ silent: true });
+        }
         this.navigate('dashboard');
       } catch (err) {
         if (errBox) {
@@ -4975,6 +5599,21 @@ Return strict raw JSON with:
         if (!unit.attempts) unit.attempts = [];
         unit.attempts.push(attemptRecord);
         this.saveUnits();
+
+        if (this.session?.provider === 'firebase' && this.session.familyCode) {
+          const tokenPromise = this.session.role === 'parent'
+            ? FirebaseAuthAdapter.getValidIdToken().catch(() => null)
+            : Promise.resolve(null);
+          tokenPromise
+            .then(tok => FirestoreSyncClient.syncUnitAttempts(this.session.familyCode, unit, tok))
+            .then(res => {
+              if (res?.ok && Array.isArray(res.attempts)) {
+                unit.attempts = res.attempts;
+                this.saveUnits();
+              }
+            })
+            .catch(err => console.warn('Attempt cloud sync notice:', sanitizeErrorMessage(err?.message)));
+        }
 
         if (attemptRecord.percentage >= 80) {
           const lockedJokes = student.dadJokes.filter(j => !j.unlocked);
@@ -5596,6 +6235,12 @@ Return strict raw JSON with:
       this.units.unshift(unit);
       this.saveUnits();
 
+      if (this.session?.provider === 'firebase' && this.session.familyCode) {
+        FirebaseAuthAdapter.getValidIdToken()
+          .then(tok => FirestoreSyncClient.upsertUnit(this.session.familyCode, unit, tok))
+          .catch(err => console.warn('Unit cloud save notice:', sanitizeErrorMessage(err?.message)));
+      }
+
       this.packetPages = [];
 
       if (unit.studentId !== this.currentStudentId) {
@@ -5738,17 +6383,17 @@ Return strict raw JSON with:
       const msName = getProfileDisplayName('student_ms');
       const activeStudent = this.getStudent();
       const summary = DadWorkAuth.getAccountSummary();
-      const fbCfg = summary.firebaseConfig;
+      const isCloudActive = this.session.provider === 'firebase';
 
       return `
         <div class="max-w-xl mx-auto space-y-6">
           <div class="space-y-1">
             <h1 class="text-2xl font-black text-slate-900">DadWork Parent Settings</h1>
-            <p class="text-xs text-slate-500">Manage family pairing, student PINs, Firebase Auth, Gemini Vision AI, and backups.</p>
+            <p class="text-xs text-slate-500">Manage family pairing, student PINs, Cloud Sync, Gemini Vision AI, and backups.</p>
           </div>
 
           <div class="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm space-y-4">
-            <div class="flex items-center justify-between gap-3">
+            <div class="flex flex-wrap items-center justify-between gap-3">
               <div class="flex items-center gap-3">
                 <span class="text-2xl">🔐</span>
                 <div>
@@ -5756,7 +6401,12 @@ Return strict raw JSON with:
                   <p class="text-xs text-slate-500">Students use this Family Code + their 4-digit PIN on the Student Login page.</p>
                 </div>
               </div>
-              ${summary.familyCode ? `<span class="px-3 py-1.5 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-800 font-mono font-black text-xs">${escapeHtml(summary.familyCode)}</span>` : ''}
+              <div class="flex items-center gap-2">
+                <span class="px-2.5 py-1 rounded-lg text-[10px] font-black uppercase ${isCloudActive ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'}">
+                  ${isCloudActive ? '☁️ Cloud Sync Active' : 'Local Demo Mode'}
+                </span>
+                ${summary.familyCode ? `<span class="px-3 py-1.5 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-800 font-mono font-black text-xs">${escapeHtml(summary.familyCode)}</span>` : ''}
+              </div>
             </div>
 
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -5772,39 +6422,13 @@ Return strict raw JSON with:
               </div>
             </div>
 
-            <button type="button" data-action="save-student-pins" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs shadow-sm transition-all">
-              Update Student PINs
-            </button>
-          </div>
-
-          <div class="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm space-y-4">
-            <div class="flex items-center justify-between gap-3">
-              <div class="flex items-center gap-3">
-                <span class="text-2xl">🔥</span>
-                <div>
-                  <h3 class="font-bold text-slate-900 text-sm">Firebase Auth &amp; Firestore Config</h3>
-                  <p class="text-xs text-slate-500">Connect your public Firebase Web App config (never paste service account private keys).</p>
-                </div>
-              </div>
-              <span class="px-2.5 py-1 rounded-lg text-[10px] font-black uppercase ${fbCfg ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'}">
-                ${fbCfg ? 'Connected' : 'Local Demo'}
-              </span>
-            </div>
-
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <input type="password" id="fb-api-key" value="" placeholder="${fbCfg ? 'Web API Key saved (paste to replace)' : 'Firebase Web API Key (AIza...)'}" class="px-3 py-2 rounded-xl border border-slate-200 text-xs font-mono" />
-              <input type="text" id="fb-project-id" value="${escapeHtml(fbCfg?.projectId || '')}" placeholder="Project ID (e.g. dadwork-app)" class="px-3 py-2 rounded-xl border border-slate-200 text-xs font-mono" />
-              <input type="text" id="fb-auth-domain" value="${escapeHtml(fbCfg?.authDomain || '')}" placeholder="Auth Domain (optional)" class="px-3 py-2 rounded-xl border border-slate-200 text-xs font-mono" />
-              <input type="text" id="fb-app-id" value="${escapeHtml(fbCfg?.appId || '')}" placeholder="App ID (optional)" class="px-3 py-2 rounded-xl border border-slate-200 text-xs font-mono" />
-            </div>
-
-            <div class="flex items-center gap-2">
-              <button type="button" data-action="save-firebase-config" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-sm transition-all">
-                Save Firebase Config
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" data-action="save-student-pins" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs shadow-sm transition-all">
+                Update Student PINs
               </button>
-              ${fbCfg ? `
-                <button type="button" data-action="clear-firebase-config" class="px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs transition-all">
-                  Disconnect Firebase
+              ${isCloudActive ? `
+                <button type="button" data-action="sync-now" class="px-4 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold text-xs transition-all">
+                  ${this.syncStatus === 'syncing' ? 'Syncing...' : 'Sync Now'}
                 </button>
               ` : ''}
             </div>
@@ -6314,28 +6938,6 @@ Return strict raw JSON with:
       }
     }
 
-    handleSaveFirebaseConfig() {
-      if (!this.session || this.session.role !== 'parent') return;
-      const apiKey = document.getElementById('fb-api-key')?.value?.trim() || FirebaseAuthAdapter.getConfig()?.apiKey || '';
-      const projectId = document.getElementById('fb-project-id')?.value?.trim() || '';
-      const authDomain = document.getElementById('fb-auth-domain')?.value?.trim() || '';
-      const appId = document.getElementById('fb-app-id')?.value?.trim() || '';
-      try {
-        FirebaseAuthAdapter.saveConfig({ apiKey, projectId, authDomain, appId });
-        alert('Firebase Web config saved! Parent Sign In / Sign Up will now authenticate against Firebase Auth.');
-        this.renderCurrentView();
-      } catch (err) {
-        alert(sanitizeErrorMessage(err?.message));
-      }
-    }
-
-    handleClearFirebaseConfig() {
-      if (!this.session || this.session.role !== 'parent') return;
-      FirebaseAuthAdapter.clearConfig();
-      alert('Firebase config removed. Reverted to Local Demo Auth.');
-      this.renderCurrentView();
-    }
-
     exportData() {
       if (!this.session || this.session.role !== 'parent') return;
       const activeUnits = this.getStudentUnits(this.currentStudentId).map(u =>
@@ -6350,12 +6952,29 @@ Return strict raw JSON with:
       downloadAnchor.remove();
     }
 
-    resetDefaults() {
+    async resetDefaults() {
       if (!this.session || this.session.role !== 'parent') return;
       if (confirm("Reset homework units back to default sample units?")) {
+        const previousIds = (this.units || []).map(u => u.id).filter(Boolean);
         localStorage.removeItem(STORAGE_KEY_UNITS);
         this.units = JSON.parse(JSON.stringify(INITIAL_UNITS));
         this.saveUnits();
+        if (this.session.provider === 'firebase' && this.session.familyCode) {
+          try {
+            const idToken = await FirebaseAuthAdapter.getValidIdToken();
+            const defaultIds = new Set(this.units.map(u => u.id));
+            await Promise.allSettled(
+              previousIds
+                .filter(id => !defaultIds.has(id))
+                .map(id => FirestoreSyncClient.deleteUnit(this.session.familyCode, id, idToken))
+            );
+            await Promise.allSettled(
+              this.units.map(u => FirestoreSyncClient.upsertUnit(this.session.familyCode, u, idToken))
+            );
+          } catch (err) {
+            console.warn('Cloud reset notice:', sanitizeErrorMessage(err?.message));
+          }
+        }
         this.renderCurrentView();
       }
     }
