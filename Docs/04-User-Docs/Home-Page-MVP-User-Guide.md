@@ -4,6 +4,7 @@
 - **Architecture References**:
   - [ADR-003-Public-HomePage-MVP-and-Firebase-Auth-Adapter.md](../02-Architecture/ADR-003-Public-HomePage-MVP-and-Firebase-Auth-Adapter.md)
   - [ADR-004-Firestore-Sync-and-Security-Rules.md](../02-Architecture/ADR-004-Firestore-Sync-and-Security-Rules.md)
+  - [ADR-005-Cloud-Function-Student-Auth.md](../02-Architecture/ADR-005-Cloud-Function-Student-Auth.md)
 
 ---
 
@@ -30,6 +31,7 @@ Designed for parents/guardians (18+) to manage the family account, upload homewo
 | **⚡ Quick Test Family Button** | 1-click button (`Create Test Parent + Student Accounts`) that seeds a test family (`parent@dadwork.test` / `DadWorkTest123!`, Family Code `DAD-2026`, Elementary PIN `1111`, Middle School PIN `2222`) so you can test both portals immediately. |
 | **Parent Header & Controls** | Shows **Viewing: [Profile] ⇄ Switch**, **Add Homework Packet**, **Settings**, **Family Code** badge, and **Sign Out**. |
 | **Parent Settings (`settings`)** | Shows **Cloud Sync Active** status + **Sync Now** button, lets parents update 4-digit Student PINs (synced to Firestore), save a **Google Gemini Vision API Key**, customize local display nicknames, and export/reset profile data. |
+| **Edit & Delete Units** | Parents can click **✏️ Edit** (to update title, subject, or grade level) or **🗑️ Delete** on any unit card or inside Study View, syncing changes directly to Firestore. |
 
 ---
 
@@ -48,6 +50,6 @@ Designed for elementary and middle-school students with strict role isolation.
 ## 4. Auth & Cloud Sync (Firebase + Local Demo Coexistence)
 
 - **Zero-Setup Cloud Sync (`firebase-config.js`)**: Public Firebase Web App config is baked into `firebase-config.js`, so every Parent Sign Up / Sign In authenticates against Firebase Auth and syncs family pairing (`families/{familyCode}`), study units (`families/{familyCode}/units/{unitId}`), and quiz attempts across Parent and Student devices automatically.
-- **Cross-Device Student Pairing**: Students on any phone, tablet, or laptop enter their parent's **Family Code** + **4-digit PIN** on the Student Login page to pull only their assigned study units and sync quiz scores back to the Parent Dashboard.
-- **1-Click Local Demo (`DAD-2026`)**: Clicking **Create Test Parent + Student Accounts** still works offline/locally with `DAD-2026` (`1111` / `2222`) without touching Firestore.
-- **Firestore Security Rules (`firestore.rules`)**: Paste the contents of [`firestore.rules`](../../firestore.rules) into **Firebase Console → Firestore Database → Rules** and click **Publish** to enforce owner-scoped writes and student-scoped attempt updates.
+- **Cross-Device Student Pairing (Phase 5 Cloud Auth)**: Students on any phone, tablet, or laptop enter their parent's 6-character **Family Code** (e.g., `DAD-7K9P2M`) + **4-digit PIN** on the Student Login page. The `verifyStudentPin` Cloud Function verifies the PIN server-side and issues a scoped Firebase token so all Firestore reads/writes require authentication.
+- **1-Click Local Demo (`DAD-2026`)**: Clicking **Create Test Parent + Student Accounts** still works offline/locally with `DAD-2026` (`1111` / `2222`) without touching Cloud Functions or Firestore.
+- **Firestore Security Rules (`firestore.rules`)**: Deploy `verifyStudentPin` first (`firebase deploy --only functions:verifyStudentPin --project dadwork`), then publish [`firestore.rules`](../../firestore.rules) in **Firebase Console → Firestore Database → Rules** (or `firebase deploy --only firestore:rules --project dadwork`).

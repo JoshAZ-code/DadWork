@@ -1,0 +1,16 @@
+{
+  "name": "dadwork-functions",
+  "description": "Firebase Cloud Functions for DadWork App (Phase 5 Student PIN Auth)",
+  "engines": {
+    "node": "20"
+  },
+  "main": "index.js",
+  "scripts": {
+    "lint": "node -c index.js"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.0.2",
+    "firebase-functions": "^6.3.2"
+  },
+  "private": true
+}

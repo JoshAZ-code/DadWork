@@ -14,67 +14,88 @@ service cloud.firestore {
       return /databases/$(database)/documents/families/$(familyCode);
     }
 
-    function isFamilyOwner(familyCode) {
+    function isParentSession() {
+      // Uses .get() so standard parent tokens without custom 'role' claim evaluate cleanly
       return isSignedIn()
+        && request.auth.token.get('role', '') != 'student';
+    }
+
+    function isFamilyOwner(familyCode) {
+      return isParentSession()
         && exists(familyPath(familyCode))
         && get(familyPath(familyCode)).data.ownerUid == request.auth.uid;
     }
 
-    match /families/{familyCode} {
-      // Exact familyCode lookup only for student device pairing (NEVER allow list: if true)
-      allow get: if true;
+    function isStudentOf(familyCode, studentId) {
+      // Uses .get() to avoid undefined-property evaluation errors on parent tokens
+      return isSignedIn()
+        && request.auth.token.get('role', '') == 'student'
+        && request.auth.token.get('familyCode', '') == familyCode
+        && request.auth.token.get('studentId', '') == studentId;
+    }
 
-      // Authenticated parent cross-device familyCode discovery scoped strictly to own ownerUid
-      allow list: if isSignedIn()
+    function isValidStudentEntry(entry) {
+      return entry is map
+        && entry.keys().hasOnly(['pinHash', 'gradeBand'])
+        && (!('pinHash' in entry) || (entry.pinHash is string && entry.pinHash.matches('^[0-9a-f]{64}$')))
+        && (!('gradeBand' in entry) || entry.gradeBand is string);
+    }
+
+    function isValidStudentsMap(students) {
+      return students is map
+        && students.keys().hasOnly(['student_es', 'student_ms'])
+        && (!('student_es' in students) || isValidStudentEntry(students.student_es))
+        && (!('student_ms' in students) || isValidStudentEntry(students.student_ms));
+    }
+
+    match /families/{familyCode} {
+      // Zero unauthenticated access: only the owning parent can read/list their family record.
+      // Students authenticate exclusively through the verifyStudentPin Cloud Function (Admin SDK).
+      allow get, list: if isParentSession()
         && resource.data.ownerUid == request.auth.uid;
 
-      // Only authenticated parents may create a family owned by their uid (zero raw PII/secrets)
-      allow create: if isSignedIn()
+      allow create: if isParentSession()
         && familyCode.matches('^DAD-[A-Z0-9]{4,8}$')
         && request.resource.data.ownerUid == request.auth.uid
         && request.resource.data.familyCode == familyCode
         && request.resource.data.salt is string
-        && request.resource.data.students is map
-        && request.resource.data.students.keys().hasOnly(['student_es', 'student_ms'])
+        && isValidStudentsMap(request.resource.data.students)
         && !('email' in request.resource.data)
         && !('emailHash' in request.resource.data)
         && !('passwordHash' in request.resource.data)
         && !('childName' in request.resource.data);
 
-      // Only the owning parent may rotate PIN hashes or delete the family
-      allow update: if isSignedIn()
+      allow update: if isParentSession()
         && resource.data.ownerUid == request.auth.uid
         && request.resource.data.ownerUid == resource.data.ownerUid
         && request.resource.data.familyCode == resource.data.familyCode
-        && request.resource.data.students is map
-        && request.resource.data.students.keys().hasOnly(['student_es', 'student_ms'])
+        && isValidStudentsMap(request.resource.data.students)
         && !('email' in request.resource.data)
         && !('emailHash' in request.resource.data)
         && !('passwordHash' in request.resource.data)
         && !('childName' in request.resource.data);
 
-      allow delete: if isSignedIn()
+      allow delete: if isParentSession()
         && resource.data.ownerUid == request.auth.uid;
 
       match /units/{unitId} {
-        // Parent or paired student possessing exact familyCode may read units inside that family
+        // Parent reads all family units; student reads strictly their own profile's units
         allow read: if isFamilyOwner(familyCode)
-          || exists(familyPath(familyCode));
+          || isStudentOf(familyCode, resource.data.studentId);
 
-        // Only owning parent may create or delete study units
         allow create: if isFamilyOwner(familyCode)
           && isValidStudentId(request.resource.data.studentId)
           && request.resource.data.id == unitId;
 
         allow delete: if isFamilyOwner(familyCode);
 
-        // Owning parent has full update rights; paired student devices may ONLY update 'attempts' & 'updatedAt'
+        // Owner has full update; scoped student may ONLY append/merge 'attempts' & 'updatedAt'
         allow update: if (
           isFamilyOwner(familyCode)
           && isValidStudentId(request.resource.data.studentId)
           && request.resource.data.id == resource.data.id
         ) || (
-          exists(familyPath(familyCode))
+          isStudentOf(familyCode, resource.data.studentId)
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['attempts', 'updatedAt'])
           && request.resource.data.attempts is list
           && request.resource.data.attempts.size() <= 50
@@ -82,6 +103,11 @@ service cloud.firestore {
           && (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is string)
         );
       }
+    }
+
+    // Admin-SDK-only brute-force throttling state (zero client access)
+    match /authRateLimits/{limitId} {
+      allow read, write: if false;
     }
 
     // Fail closed on all other collections

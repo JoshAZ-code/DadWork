@@ -2,3 +2,9 @@ __pycache__/
 *.pyc
 .DS_Store
 Daily Startup.txt
+functions/node_modules/
+.firebase/
+*firebase-adminsdk*.json
+*-service-account*.json
+.env
+.env.*

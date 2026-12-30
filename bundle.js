@@ -50,9 +50,11 @@
     const raw = msg ? String(msg) : 'Unexpected error occurred.';
     return raw
       .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED_KEY]')
-      .replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]')
-      .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED_TOKEN]')
-      .replace(/("(?:idToken|refreshToken|id_token|refresh_token)"\s*:\s*")[^"]+(")/gi, '$1[REDACTED]$2')
+      .replace(/([?&](?:key|apiKey|id_token|refresh_token|idToken|refreshToken|customToken|token|pin)=)[^&\s]+/gi, '$1[REDACTED]')
+      .replace(/\b((?:id_token|refresh_token|idToken|refreshToken|customToken|pin)\s*=\s*)[^&\s"']+/gi, '$1[REDACTED]')
+      .replace(/(Bearer\s+)[A-Za-z0-9._+/=-]+/gi, '$1[REDACTED_TOKEN]')
+      .replace(/(["']?(?:idToken|refreshToken|customToken|id_token|refresh_token|pin)["']?\s*:\s*["']?)[^"',}\s]+(["']?)/gi, '$1[REDACTED]$2')
+      .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b/g, '[REDACTED_JWT]')
       .slice(0, 240);
   }
 
@@ -178,6 +180,7 @@
       studentId,
       title: String(raw.title || 'Study Unit').slice(0, 140),
       subject: String(raw.subject || 'General Studies').slice(0, 60),
+      gradeLevel: sanitizePiiText(String(raw.gradeLevel || '')).trim().slice(0, 40),
       notes: String(raw.notes || '').slice(0, 500),
       diagramType,
       dateAdded: String(raw.dateAdded || new Date().toISOString().split('T')[0]).slice(0, 20),
@@ -233,7 +236,7 @@
       throw new Error('Secure Web Crypto API is required.');
     }
     const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    const bytes = new Uint8Array(4);
+    const bytes = new Uint8Array(6);
     window.crypto.getRandomValues(bytes);
     const suffix = Array.from(bytes, b => chars[b % chars.length]).join('');
     return `DAD-${suffix}`;
@@ -321,7 +324,29 @@
       if (rawStrings.some(v => /BEGIN\s+(?:RSA\s+)?PRIVATE\s+KEY|"private_key"|"client_email"|"service_account"|gserviceaccount\.com/i.test(v))) {
         return null;
       }
-      return { apiKey, authDomain, projectId, appId };
+      const verifyStudentPinUrl = typeof cfg.verifyStudentPinUrl === 'string' ? cfg.verifyStudentPinUrl.trim() : '';
+      return { apiKey, authDomain, projectId, appId, verifyStudentPinUrl };
+    },
+
+    getVerifyStudentPinUrl() {
+      const cfg = this.getConfig();
+      if (!cfg) throw new Error('Firebase config not set.');
+      if (cfg.verifyStudentPinUrl) {
+        try {
+          const parsed = new URL(cfg.verifyStudentPinUrl);
+          if (
+            parsed.protocol === 'https:' &&
+            !parsed.username &&
+            !parsed.password &&
+            !parsed.search &&
+            !parsed.hash &&
+            /\.(cloudfunctions\.net|run\.app)$/i.test(parsed.hostname)
+          ) {
+            return parsed.toString();
+          }
+        } catch (e) {}
+      }
+      return `https://us-central1-${encodeURIComponent(cfg.projectId)}.cloudfunctions.net/verifyStudentPin`;
     },
 
     getTokens() {
@@ -404,13 +429,53 @@
       };
     },
 
+    async signInStudentWithCloudFunction({ familyCode, studentId, pin }) {
+      const cfg = this.getConfig();
+      if (!cfg) throw new Error('Firebase config not set.');
+      const fnRes = await fetch(this.getVerifyStudentPinUrl(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ familyCode, studentId, pin })
+      });
+      const fnData = await fnRes.json().catch(() => ({}));
+      if (!fnRes.ok || !fnData.customToken) {
+        throw new Error(sanitizeErrorMessage(fnData?.error || 'Invalid family code or PIN.'));
+      }
+
+      const authRes = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=${encodeURIComponent(cfg.apiKey)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: fnData.customToken, returnSecureToken: true })
+      });
+      const authData = await authRes.json().catch(() => ({}));
+      if (!authRes.ok || !authData.idToken || !authData.refreshToken) {
+        throw new Error(sanitizeErrorMessage(authData?.error?.message || 'Student sign-in failed.'));
+      }
+
+      this.saveTokens({
+        uid: authData.localId || `stu:${familyCode}:${studentId}`,
+        idToken: authData.idToken,
+        refreshToken: authData.refreshToken,
+        expiresIn: authData.expiresIn
+      });
+
+      return {
+        uid: authData.localId || `stu:${familyCode}:${studentId}`,
+        familyCode: fnData.familyCode || familyCode,
+        studentId: fnData.studentId || studentId,
+        idToken: authData.idToken,
+        refreshToken: authData.refreshToken,
+        expiresIn: authData.expiresIn
+      };
+    },
+
     async refreshIdToken() {
       if (this._refreshPromise) return this._refreshPromise;
       this._refreshPromise = (async () => {
         const cfg = this.getConfig();
         const tokens = this.getTokens();
         if (!cfg || !tokens?.refreshToken) {
-          throw new Error('Parent session expired. Please sign in again.');
+          throw new Error('Session expired. Please sign in again.');
         }
         const body = `grant_type=refresh_token&refresh_token=${encodeURIComponent(tokens.refreshToken)}`;
         const res = await fetch(`https://securetoken.googleapis.com/v1/token?key=${encodeURIComponent(cfg.apiKey)}`, {
@@ -424,7 +489,7 @@
             this.clearTokens();
             localStorage.removeItem(STORAGE_KEY_SESSION);
           }
-          throw new Error('Parent session expired. Please sign in again.');
+          throw new Error('Session expired. Please sign in again.');
         }
         const updated = this.saveTokens({
           uid: data.user_id || tokens.uid,
@@ -443,7 +508,7 @@
 
     async getValidIdToken() {
       const tokens = this.getTokens();
-      if (!tokens) throw new Error('Parent session expired. Please sign in again.');
+      if (!tokens) throw new Error('Session expired. Please sign in again.');
       if (tokens.idToken && Date.now() < Number(tokens.expiresAt || 0)) {
         return tokens.idToken;
       }
@@ -525,12 +590,14 @@
     async request(path, options = {}, idToken = null) {
       const cfg = FirebaseAuthAdapter.getConfig();
       if (!cfg) throw new Error('Firebase config unavailable.');
-      const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
-      if (idToken) {
-        headers['Authorization'] = `Bearer ${idToken}`;
-      } else {
-        headers['X-Goog-Api-Key'] = cfg.apiKey;
+      if (!idToken || typeof idToken !== 'string') {
+        throw new Error('Session expired. Please sign in again.');
       }
+      const headers = {
+        'Content-Type': 'application/json',
+        ...(options.headers || {}),
+        'Authorization': `Bearer ${idToken}`
+      };
       const url = `${this.getBaseUrl(cfg)}${path}`;
       const res = await fetch(url, { ...options, headers });
       return res;
@@ -553,10 +620,10 @@
       return prepared;
     },
 
-    async getFamily(familyCode) {
+    async getFamily(familyCode, idToken) {
       const cleanCode = String(familyCode || '').trim().toUpperCase();
       if (!/^DAD-[A-Z0-9]{4,8}$/.test(cleanCode)) return null;
-      const res = await this.request(`/families/${encodeURIComponent(cleanCode)}`, { method: 'GET' });
+      const res = await this.request(`/families/${encodeURIComponent(cleanCode)}`, { method: 'GET' }, idToken);
       if (res.status === 404) return null;
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(sanitizeErrorMessage(data?.error?.message || 'Failed to look up Family Code.'));
@@ -643,7 +710,7 @@
         .filter(Boolean);
     },
 
-    async fetchUnitsForStudent(familyCode, studentId) {
+    async fetchUnitsForStudent(familyCode, studentId, idToken) {
       const normId = normalizeStudentId(studentId);
       const res = await this.request(
         `/families/${encodeURIComponent(familyCode)}:runQuery`,
@@ -662,7 +729,8 @@
               limit: 100
             }
           })
-        }
+        },
+        idToken
       );
       if (res.status === 404) return [];
       const rows = await res.json().catch(() => []);
@@ -880,6 +948,28 @@
       const fbConfig = FirebaseAuthAdapter.getConfig();
       const localFamily = this.getFamilyAccount();
 
+      if (localFamily && localFamily.provider === 'local' && localFamily.familyCode === 'DAD-2026' && cleanEmail === 'parent@dadwork.test') {
+        const emailHash = await sha256SaltedHex(localFamily.salt, cleanEmail);
+        const passwordHash = await sha256SaltedHex(localFamily.salt, password);
+        if (!constantTimeEqual(emailHash, localFamily.emailHash) || !constantTimeEqual(passwordHash, localFamily.passwordHash)) {
+          recordAuthFailure('parent');
+          throw new Error('Invalid parent email or password.');
+        }
+        clearAuthFailure('parent');
+        const session = {
+          version: 1,
+          role: 'parent',
+          studentId: 'student_es',
+          familyCode: localFamily.familyCode,
+          provider: 'local',
+          uid: '',
+          emailMasked: localFamily.emailMasked,
+          createdAt: new Date().toISOString()
+        };
+        localStorage.setItem(STORAGE_KEY_SESSION, JSON.stringify(session));
+        return session;
+      }
+
       if (fbConfig) {
         try {
           const fbRes = await FirebaseAuthAdapter.signInParent(cleanEmail, password);
@@ -984,78 +1074,93 @@
       const cleanCode = String(familyCode || '').trim().toUpperCase();
       const cleanPin = String(pin || '').trim();
       if (!/^DAD-[A-Z0-9]{4,8}$/.test(cleanCode) || !/^\d{4}$/.test(cleanPin)) {
-        throw new Error('Enter a valid Family Code (e.g. DAD-XXXX) and 4-digit PIN.');
+        throw new Error('Enter a valid Family Code (e.g. DAD-7K9P2M) and 4-digit PIN.');
       }
 
       const localFamily = this.getFamilyAccount();
       const isLocalDemo = localFamily && localFamily.provider === 'local' && localFamily.familyCode === cleanCode;
       const fbConfig = FirebaseAuthAdapter.getConfig();
 
-      let family = null;
-      let provider = 'local';
-
       if (isLocalDemo) {
-        family = localFamily;
-        provider = 'local';
-      } else if (fbConfig) {
-        try {
-          const remoteFamily = await FirestoreSyncClient.getFamily(cleanCode);
-          if (remoteFamily) {
-            family = remoteFamily;
-            provider = 'firebase';
-          }
-        } catch (err) {
-          if (localFamily && localFamily.familyCode === cleanCode) {
-            family = localFamily;
-            provider = localFamily.provider || 'firebase';
-          } else {
-            throw err;
-          }
+        const stu = localFamily.students?.[normId];
+        if (!stu) {
+          recordAuthFailure('student');
+          throw new Error('Student profile not found.');
         }
-        if (!family && localFamily && localFamily.familyCode === cleanCode && localFamily.provider === 'local') {
-          family = localFamily;
-          provider = 'local';
+        const pinHash = await sha256SaltedHex(localFamily.salt, cleanPin);
+        if (!constantTimeEqual(pinHash, stu.pinHash)) {
+          recordAuthFailure('student');
+          throw new Error('Incorrect 4-digit PIN.');
         }
-      } else if (localFamily && localFamily.familyCode === cleanCode) {
-        family = localFamily;
-        provider = localFamily.provider || 'local';
+        clearAuthFailure('student');
+        const session = {
+          version: 1,
+          role: 'student',
+          studentId: normId,
+          familyCode: localFamily.familyCode,
+          provider: 'local',
+          uid: '',
+          createdAt: new Date().toISOString()
+        };
+        localStorage.setItem(STORAGE_KEY_SESSION, JSON.stringify(session));
+        return session;
       }
 
-      if (!family || family.familyCode !== cleanCode) {
+      if (cleanCode === 'DAD-2026' && !isLocalDemo) {
+        recordAuthFailure('student');
+        throw new Error('Click "Create Test Parent + Student Accounts" on the Parent page first to use demo code DAD-2026.');
+      }
+
+      if (fbConfig) {
+        try {
+          const authRes = await FirebaseAuthAdapter.signInStudentWithCloudFunction({
+            familyCode: cleanCode,
+            studentId: normId,
+            pin: cleanPin
+          });
+          clearAuthFailure('student');
+          const session = {
+            version: 1,
+            role: 'student',
+            studentId: normId,
+            familyCode: authRes.familyCode,
+            provider: 'firebase',
+            uid: authRes.uid,
+            emailMasked: '',
+            createdAt: new Date().toISOString()
+          };
+          localStorage.setItem(STORAGE_KEY_SESSION, JSON.stringify(session));
+          return session;
+        } catch (err) {
+          recordAuthFailure('student');
+          throw err;
+        }
+      }
+
+      if (!localFamily || localFamily.familyCode !== cleanCode) {
         recordAuthFailure('student');
         throw new Error('Family Code not found. Check the code with your parent and try again.');
       }
 
-      const stu = family.students?.[normId];
+      const stu = localFamily.students?.[normId];
       if (!stu) {
         recordAuthFailure('student');
         throw new Error('Student profile not found.');
       }
 
-      const pinHash = await sha256SaltedHex(family.salt, cleanPin);
+      const pinHash = await sha256SaltedHex(localFamily.salt, cleanPin);
       if (!constantTimeEqual(pinHash, stu.pinHash)) {
         recordAuthFailure('student');
         throw new Error('Incorrect 4-digit PIN.');
       }
 
       clearAuthFailure('student');
-      if (provider === 'firebase') {
-        this.saveFamilyAccount({
-          familyCode: family.familyCode,
-          salt: family.salt,
-          emailMasked: family.emailMasked || '',
-          provider: 'firebase',
-          students: family.students,
-          createdAt: family.createdAt || new Date().toISOString()
-        });
-      }
-
       const session = {
         version: 1,
         role: 'student',
         studentId: normId,
-        familyCode: family.familyCode,
-        provider,
+        familyCode: localFamily.familyCode,
+        provider: localFamily.provider || 'local',
         uid: '',
         createdAt: new Date().toISOString()
       };
@@ -1132,7 +1237,7 @@
         const raw = JSON.parse(localStorage.getItem(STORAGE_KEY_SESSION) || 'null');
         if (raw && (raw.role === 'parent' || raw.role === 'student')) {
           const provider = raw.provider === 'firebase' ? 'firebase' : 'local';
-          if (provider === 'firebase' && raw.role === 'parent') {
+          if (provider === 'firebase') {
             const tokens = FirebaseAuthAdapter.getTokens();
             if (!tokens?.refreshToken) {
               return null;
@@ -1167,8 +1272,17 @@
     createTestFamilyAccounts: () => LocalDemoAuthProvider.createTestFamilyAccounts(),
     updateStudentPin: (studentId, pin) => LocalDemoAuthProvider.updateStudentPin(studentId, pin),
     signOut() {
+      let wasFirebase = false;
+      try {
+        const raw = JSON.parse(localStorage.getItem(STORAGE_KEY_SESSION) || 'null');
+        wasFirebase = raw?.provider === 'firebase';
+      } catch (e) {}
       localStorage.removeItem(STORAGE_KEY_SESSION);
       FirebaseAuthAdapter.clearTokens();
+      if (wasFirebase) {
+        localStorage.removeItem(STORAGE_KEY_FAMILY);
+        localStorage.removeItem(STORAGE_KEY_UNITS);
+      }
     }
   };
 
@@ -3706,6 +3820,14 @@ Return strict raw JSON with:
               </button>
             ` : ''}
             ${session?.role === 'parent' ? `
+              <button type="button" data-action="edit-unit" data-unit-id="${escapeHtml(unit.id)}" class="px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold transition-all flex items-center gap-1 shadow-sm">
+                <span>✏️</span>
+                <span>Edit</span>
+              </button>
+              <button type="button" data-action="delete-unit" data-unit-id="${escapeHtml(unit.id)}" class="px-3 py-1.5 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold transition-all flex items-center gap-1 shadow-sm">
+                <span>🗑️</span>
+                <span>Delete</span>
+              </button>
               <button type="button" data-action="copy-share-link" data-unit-id="${escapeHtml(unit.id)}" class="px-3 py-1.5 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm">
                 <span>📤</span>
                 <span>Send Link to ${escapeHtml(student.name)}</span>
@@ -4191,7 +4313,8 @@ Return strict raw JSON with:
           }
         } else if (this.session.role === 'student') {
           const normId = normalizeStudentId(this.session.studentId);
-          const remoteUnits = await FirestoreSyncClient.fetchUnitsForStudent(this.session.familyCode, normId);
+          const idToken = await FirebaseAuthAdapter.getValidIdToken();
+          const remoteUnits = await FirestoreSyncClient.fetchUnitsForStudent(this.session.familyCode, normId, idToken);
           this.mergeRemoteUnits(remoteUnits, { studentOnlyId: normId });
         }
         this.syncStatus = 'synced';
@@ -4429,6 +4552,15 @@ Return strict raw JSON with:
           case 'sync-now':
             this.syncWithCloud({ silent: false });
             break;
+          case 'edit-unit':
+            this.openEditUnitModal(target.dataset.unitId);
+            break;
+          case 'delete-unit':
+            this.openDeleteUnitModal(target.dataset.unitId);
+            break;
+          case 'confirm-delete-unit':
+            this.deleteUnit(target.dataset.unitId);
+            break;
         }
       });
 
@@ -4440,6 +4572,7 @@ Return strict raw JSON with:
         if (action === 'parent-signin') this.handleParentSignIn();
         if (action === 'parent-signup') this.handleParentSignUp();
         if (action === 'student-signin') this.handleStudentSignIn();
+        if (action === 'edit-unit-form') this.saveEditedUnit(form.dataset.unitId);
       });
 
       document.addEventListener('change', (e) => {
@@ -4578,6 +4711,7 @@ Return strict raw JSON with:
     }
 
     signOut() {
+      const wasFirebase = this.session?.provider === 'firebase';
       if (this.activeQuizRunner) {
         this.activeQuizRunner.stopTimer();
         this.activeQuizRunner = null;
@@ -4588,6 +4722,9 @@ Return strict raw JSON with:
       this.activeUnitId = null;
       this.packetPages = [];
       window._pendingNewUnit = null;
+      if (wasFirebase) {
+        this.units = [];
+      }
       this.currentView = 'home';
       this.renderHeader();
       this.renderCurrentView();
@@ -5025,7 +5162,7 @@ Return strict raw JSON with:
             <form data-submit-action="student-signin" class="space-y-4">
               <div>
                 <label class="block text-xs font-bold text-slate-700 mb-1">Family Code</label>
-                <input type="text" id="student-login-code" required value="" placeholder="e.g. DAD-2026"
+                <input type="text" id="student-login-code" required value="" placeholder="e.g. DAD-7K9P2M"
                        class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-mono uppercase tracking-wider focus:outline-none focus:ring-2 focus:ring-amber-500" />
               </div>
 
@@ -5305,6 +5442,12 @@ Return strict raw JSON with:
 
                       <div class="flex items-center gap-2">
                         ${this.session?.role === 'parent' ? `
+                          <button type="button" data-action="edit-unit" data-unit-id="${safeUnitId}" class="px-2 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="Edit unit details">
+                            ✏️
+                          </button>
+                          <button type="button" data-action="delete-unit" data-unit-id="${safeUnitId}" class="px-2 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-xs font-bold text-rose-700 transition-all" title="Delete unit">
+                            🗑️
+                          </button>
                           <button type="button" data-action="copy-share-link" data-unit-id="${safeUnitId}" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="Copy link to send to ${escapeHtml(student.name)}">
                             📤 Send Link
                           </button>
@@ -5394,6 +5537,12 @@ Return strict raw JSON with:
 
                     <div class="flex items-center gap-1.5">
                       ${this.session?.role === 'parent' ? `
+                        <button type="button" data-action="edit-unit" data-unit-id="${safeUnitId}" class="px-2 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="Edit unit details">
+                          ✏️
+                        </button>
+                        <button type="button" data-action="delete-unit" data-unit-id="${safeUnitId}" class="px-2 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-xs font-bold text-rose-700 transition-all" title="Delete unit">
+                          🗑️
+                        </button>
                         <button type="button" data-action="copy-share-link" data-unit-id="${safeUnitId}" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="Copy shareable link">
                           📤
                         </button>
@@ -5601,10 +5750,7 @@ Return strict raw JSON with:
         this.saveUnits();
 
         if (this.session?.provider === 'firebase' && this.session.familyCode) {
-          const tokenPromise = this.session.role === 'parent'
-            ? FirebaseAuthAdapter.getValidIdToken().catch(() => null)
-            : Promise.resolve(null);
-          tokenPromise
+          FirebaseAuthAdapter.getValidIdToken()
             .then(tok => FirestoreSyncClient.syncUnitAttempts(this.session.familyCode, unit, tok))
             .then(res => {
               if (res?.ok && Array.isArray(res.attempts)) {
@@ -6935,6 +7081,183 @@ Return strict raw JSON with:
         this.renderCurrentView();
       } catch (err) {
         alert(sanitizeErrorMessage(err?.message));
+      }
+    }
+
+    openEditUnitModal(unitId) {
+      if (this.session?.role !== 'parent') return;
+      const unit = this.units.find(u => u.id === unitId);
+      if (!unit) return;
+
+      const subjects = ['Math', 'Spelling', 'Vocabulary', 'Science', 'Social Studies', 'Reading', 'Writing', 'General Studies'];
+      if (unit.subject && !subjects.includes(unit.subject)) {
+        subjects.unshift(unit.subject);
+      }
+      const gradeOptions = [
+        { value: '', label: 'Student Profile Default' },
+        { value: 'K-2', label: 'K-2' },
+        { value: 'Grades 3-5', label: 'Grades 3-5' },
+        { value: 'Elementary School', label: 'Elementary School' },
+        { value: 'Grades 6-8', label: 'Grades 6-8' },
+        { value: 'Middle School', label: 'Middle School' }
+      ];
+      if (unit.gradeLevel && !gradeOptions.some(g => g.value === unit.gradeLevel)) {
+        gradeOptions.push({ value: unit.gradeLevel, label: unit.gradeLevel });
+      }
+
+      this.openModal(`
+        <form data-submit-action="edit-unit-form" data-unit-id="${escapeHtml(unit.id)}" class="space-y-4">
+          <div class="flex items-center gap-2.5">
+            <span class="text-2xl">✏️</span>
+            <div>
+              <h3 class="text-lg font-black text-slate-900">Edit Study Unit</h3>
+              <p class="text-xs text-slate-500">Update the unit title, subject, or grade level.</p>
+            </div>
+          </div>
+
+          <div id="edit-unit-error" class="hidden p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-800"></div>
+
+          <div>
+            <label class="block text-xs font-bold text-slate-700 mb-1">Unit Title</label>
+            <input type="text" id="edit-unit-title" maxlength="140" required value="${escapeHtml(unit.title || '')}"
+                   class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1">Subject</label>
+              <select id="edit-unit-subject" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                ${subjects.map(s => `<option value="${escapeHtml(s)}" ${s === unit.subject ? 'selected' : ''}>${escapeHtml(s)}</option>`).join('')}
+              </select>
+            </div>
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1">Grade Level</label>
+              <select id="edit-unit-grade" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                ${gradeOptions.map(g => `<option value="${escapeHtml(g.value)}" ${g.value === (unit.gradeLevel || '') ? 'selected' : ''}>${escapeHtml(g.label)}</option>`).join('')}
+              </select>
+            </div>
+          </div>
+
+          <div class="flex items-center justify-end gap-2 pt-2">
+            <button type="button" data-action="close-modal" class="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50">
+              Cancel
+            </button>
+            <button type="submit" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black shadow-sm">
+              Save Changes
+            </button>
+          </div>
+        </form>
+      `);
+    }
+
+    async saveEditedUnit(unitId) {
+      if (this.session?.role !== 'parent') return;
+      const unit = this.units.find(u => u.id === unitId);
+      if (!unit) return;
+
+      const titleInput = document.getElementById('edit-unit-title');
+      const subjectInput = document.getElementById('edit-unit-subject');
+      const gradeInput = document.getElementById('edit-unit-grade');
+      const errBox = document.getElementById('edit-unit-error');
+
+      const cleanTitle = sanitizePiiText(String(titleInput?.value || '')).trim().slice(0, 140);
+      if (!cleanTitle) {
+        if (errBox) {
+          errBox.textContent = 'Unit title cannot be blank.';
+          errBox.classList.remove('hidden');
+        }
+        return;
+      }
+
+      const cleanSubject = sanitizePiiText(String(subjectInput?.value || 'General Studies')).trim().slice(0, 60) || 'General Studies';
+      const cleanGrade = sanitizePiiText(String(gradeInput?.value || '')).trim().slice(0, 40);
+
+      unit.title = cleanTitle;
+      unit.subject = cleanSubject;
+      unit.gradeLevel = cleanGrade;
+      unit.updatedAt = new Date().toISOString();
+
+      this.saveUnits();
+      this.closeModal();
+      this.renderCurrentView();
+
+      if (this.session.provider === 'firebase' && this.session.familyCode) {
+        try {
+          const idToken = await FirebaseAuthAdapter.getValidIdToken();
+          await FirestoreSyncClient.upsertUnit(this.session.familyCode, unit, idToken);
+        } catch (err) {
+          alert(`Saved locally, but cloud sync failed: ${sanitizeErrorMessage(err?.message)}`);
+        }
+      }
+    }
+
+    openDeleteUnitModal(unitId) {
+      if (this.session?.role !== 'parent') return;
+      const unit = this.units.find(u => u.id === unitId);
+      if (!unit) return;
+
+      this.openModal(`
+        <div class="space-y-4">
+          <div class="flex items-center gap-2.5">
+            <span class="text-2xl">🗑️</span>
+            <div>
+              <h3 class="text-lg font-black text-slate-900">Delete Study Unit?</h3>
+              <p class="text-xs text-slate-500">This removes the unit and its quiz attempts from this family.</p>
+            </div>
+          </div>
+
+          <div class="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-900">
+            Unit: <span id="delete-unit-modal-title"></span>
+          </div>
+
+          <div id="delete-unit-error" class="hidden p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs font-bold text-amber-900"></div>
+
+          <div class="flex items-center justify-end gap-2 pt-2">
+            <button type="button" data-action="close-modal" class="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-50">
+              Cancel
+            </button>
+            <button type="button" data-action="confirm-delete-unit" data-unit-id="${escapeHtml(unit.id)}" class="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black shadow-sm">
+              Delete Unit
+            </button>
+          </div>
+        </div>
+      `);
+      const titleEl = document.getElementById('delete-unit-modal-title');
+      if (titleEl) titleEl.textContent = unit.title || 'Study Unit';
+    }
+
+    async deleteUnit(unitId) {
+      if (this.session?.role !== 'parent') return;
+      const idx = this.units.findIndex(u => u.id === unitId);
+      if (idx === -1) return;
+
+      if (this.session.provider === 'firebase' && this.session.familyCode) {
+        try {
+          const idToken = await FirebaseAuthAdapter.getValidIdToken();
+          await FirestoreSyncClient.deleteUnit(this.session.familyCode, unitId, idToken);
+        } catch (err) {
+          const errBox = document.getElementById('delete-unit-error');
+          const msg = `Could not delete from cloud: ${sanitizeErrorMessage(err?.message)}`;
+          if (errBox) {
+            errBox.textContent = msg;
+            errBox.classList.remove('hidden');
+          } else {
+            alert(msg);
+          }
+          return;
+        }
+      }
+
+      this.units.splice(idx, 1);
+      if (this.activeUnitId === unitId) {
+        this.activeUnitId = null;
+      }
+      this.saveUnits();
+      this.closeModal();
+      if (this.currentView === 'study' || this.currentView === 'progression') {
+        this.navigate('units');
+      } else {
+        this.renderCurrentView();
       }
     }
 
