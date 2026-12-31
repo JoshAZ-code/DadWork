@@ -91,3 +91,28 @@ button {
 input:focus, button:focus {
   outline: none;
 }
+
+@media print {
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+  #app-header,
+  #dadwork-global-modal,
+  #packet-original-viewer,
+  footer,
+  .no-print,
+  button[data-action],
+  #study-panel-scratchpad {
+    display: none !important;
+  }
+  #study-panel-lesson,
+  #study-panel-memory {
+    display: block !important;
+    break-inside: avoid;
+  }
+  .study-session-container {
+    max-width: 100% !important;
+    padding: 0 !important;
+  }
+}

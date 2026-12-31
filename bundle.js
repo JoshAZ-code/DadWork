@@ -115,8 +115,8 @@
     const studentId = normalizeStudentId(raw.studentId || fallbackStudentId);
     const rawId = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `unit_${studentId}_${Date.now()}`;
     const safeId = rawId
-      
-      .replace(/[^A-Za-z0-9_-]/g, '_');
+      .replace(/[^A-Za-z0-9_-]/g, '_')
+      .slice(0, 120);
 
     const diagramType = (raw.diagramType === 'insect' || raw.diagramType === 'flower') ? raw.diagramType : null;
     const sg = raw.studyGuide && typeof raw.studyGuide === 'object' ? raw.studyGuide : {};
@@ -178,9 +178,12 @@
     return {
       id: safeId,
       studentId,
-      title: String(raw.title || 'Study Unit').slice(0, 140),
+      title: sanitizePiiText(String(raw.title || 'Study Unit')).trim().slice(0, 140) || 'Study Unit',
       subject: String(raw.subject || 'General Studies').slice(0, 60),
       gradeLevel: sanitizePiiText(String(raw.gradeLevel || '')).trim().slice(0, 40),
+      status: (raw.status === undefined || raw.status === null || raw.status === '')
+        ? 'published'
+        : (raw.status === 'published' ? 'published' : 'draft'),
       notes: String(raw.notes || '').slice(0, 500),
       diagramType,
       dateAdded: String(raw.dateAdded || new Date().toISOString().split('T')[0]).slice(0, 20),
@@ -221,6 +224,7 @@
   const STORAGE_KEY_FAMILY = 'dadwork_family_account_v1';
   const STORAGE_KEY_FIREBASE_TOKENS = 'dadwork_firebase_tokens_v1';
   const STORAGE_KEY_THROTTLE = 'dadwork_auth_throttle_v1';
+  const STORAGE_KEY_DEEP_LINK = 'dadwork_pending_deep_link_unit_v1';
 
   function generateRandomHex(byteLen = 16) {
     if (!window.crypto || !window.crypto.getRandomValues) {
@@ -1237,12 +1241,14 @@
         const raw = JSON.parse(localStorage.getItem(STORAGE_KEY_SESSION) || 'null');
         if (raw && (raw.role === 'parent' || raw.role === 'student')) {
           const provider = raw.provider === 'firebase' ? 'firebase' : 'local';
-          if (provider === 'firebase') {
+          const isLockedHandoff = raw.lockedHandoff === true && raw.role === 'student';
+          if (provider === 'firebase' && !isLockedHandoff) {
             const tokens = FirebaseAuthAdapter.getTokens();
             if (!tokens?.refreshToken) {
               return null;
             }
           }
+          const rawHandoffCode = isLockedHandoff ? String(raw.handoffFamilyCode || '').trim().toUpperCase() : '';
           return {
             version: 1,
             role: raw.role,
@@ -1251,7 +1257,11 @@
             provider,
             uid: String(raw.uid || ''),
             emailMasked: String(raw.emailMasked || ''),
-            createdAt: String(raw.createdAt || '')
+            createdAt: String(raw.createdAt || ''),
+            lockedHandoff: isLockedHandoff,
+            handoffParentEmailMasked: isLockedHandoff ? String(raw.handoffParentEmailMasked || '').slice(0, 80) : '',
+            handoffProvider: isLockedHandoff ? (raw.handoffProvider === 'firebase' ? 'firebase' : 'local') : '',
+            handoffFamilyCode: /^DAD-[A-Z0-9]{4,8}$/.test(rawHandoffCode) ? rawHandoffCode : ''
           };
         }
       } catch (e) {}
@@ -1271,6 +1281,135 @@
     signInStudent: (payload) => LocalDemoAuthProvider.signInStudent(payload),
     createTestFamilyAccounts: () => LocalDemoAuthProvider.createTestFamilyAccounts(),
     updateStudentPin: (studentId, pin) => LocalDemoAuthProvider.updateStudentPin(studentId, pin),
+    enterStudentHandoff(studentId, parentSession) {
+      if (!parentSession || parentSession.role !== 'parent' || parentSession.lockedHandoff) {
+        throw new Error('Parent session required to hand device to student.');
+      }
+      const normStudentId = normalizeStudentId(studentId);
+      const handoffProvider = parentSession.provider === 'firebase' ? 'firebase' : 'local';
+      if (handoffProvider === 'firebase') {
+        FirebaseAuthAdapter.clearTokens();
+        localStorage.removeItem(STORAGE_KEY_FAMILY);
+      }
+      const rawMasked = String(parentSession.emailMasked || '').trim().slice(0, 80);
+      const lockedSession = {
+        version: 1,
+        role: 'student',
+        studentId: normStudentId,
+        familyCode: String(parentSession.familyCode || ''),
+        provider: handoffProvider,
+        uid: '',
+        emailMasked: '',
+        createdAt: new Date().toISOString(),
+        lockedHandoff: true,
+        handoffParentEmailMasked: rawMasked ? (rawMasked.includes('*') ? rawMasked : maskEmail(rawMasked)) : '',
+        handoffProvider,
+        handoffFamilyCode: String(parentSession.familyCode || '')
+      };
+      localStorage.setItem(STORAGE_KEY_SESSION, JSON.stringify(lockedSession));
+      return lockedSession;
+    },
+    async unlockParentFromHandoff({ email, password }) {
+      const lockedSession = this.getSession();
+      if (!lockedSession || !lockedSession.lockedHandoff) {
+        throw new Error('No locked student handoff session active.');
+      }
+      checkAuthThrottle('parent');
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      if (!cleanEmail || !password) {
+        throw new Error('Please enter your parent email and password.');
+      }
+
+      if (lockedSession.handoffProvider === 'firebase') {
+        const previousSnapshot = JSON.stringify(lockedSession);
+        if (!/^DAD-[A-Z0-9]{4,8}$/.test(lockedSession.handoffFamilyCode || '')) {
+          recordAuthFailure('parent');
+          throw new Error('Locked handoff session is missing a valid family record.');
+        }
+        let authSucceeded = false;
+        try {
+          const fbRes = await FirebaseAuthAdapter.signInParent(cleanEmail, password);
+          authSucceeded = true;
+          const remoteFamily = await FirestoreSyncClient.findFamilyByOwnerUid(fbRes.uid, fbRes.idToken);
+          if (!remoteFamily?.familyCode || remoteFamily.familyCode !== lockedSession.handoffFamilyCode) {
+            throw new Error('That parent account does not match the family that started this handoff.');
+          }
+          clearAuthFailure('parent');
+          const familyCode = remoteFamily.familyCode;
+          LocalDemoAuthProvider.saveFamilyAccount({
+            familyCode,
+            salt: remoteFamily.salt,
+            emailMasked: remoteFamily.emailMasked || maskEmail(fbRes.email),
+            provider: 'firebase',
+            students: remoteFamily.students,
+            createdAt: remoteFamily.createdAt || new Date().toISOString()
+          });
+          const parentSession = {
+            version: 1,
+            role: 'parent',
+            studentId: lockedSession.studentId || 'student_es',
+            familyCode,
+            provider: 'firebase',
+            uid: fbRes.uid || '',
+            emailMasked: maskEmail(fbRes.email),
+            createdAt: new Date().toISOString()
+          };
+          localStorage.setItem(STORAGE_KEY_SESSION, JSON.stringify(parentSession));
+          return parentSession;
+        } catch (err) {
+          if (authSucceeded) {
+            FirebaseAuthAdapter.clearTokens();
+            localStorage.setItem(STORAGE_KEY_SESSION, previousSnapshot);
+          }
+          recordAuthFailure('parent');
+          throw err;
+        }
+      }
+
+      const localFamily = LocalDemoAuthProvider.getFamilyAccount();
+      if (
+        !localFamily ||
+        localFamily.provider !== 'local' ||
+        localFamily.familyCode !== lockedSession.handoffFamilyCode ||
+        typeof localFamily.emailHash !== 'string' ||
+        typeof localFamily.passwordHash !== 'string'
+      ) {
+        recordAuthFailure('parent');
+        throw new Error('Local family record not found.');
+      }
+      const emailHash = await sha256SaltedHex(localFamily.salt, cleanEmail);
+      const passwordHash = await sha256SaltedHex(localFamily.salt, password);
+      if (!constantTimeEqual(emailHash, localFamily.emailHash) || !constantTimeEqual(passwordHash, localFamily.passwordHash)) {
+        recordAuthFailure('parent');
+        throw new Error('Invalid parent email or password.');
+      }
+      clearAuthFailure('parent');
+      const parentSession = {
+        version: 1,
+        role: 'parent',
+        studentId: lockedSession.studentId || 'student_es',
+        familyCode: localFamily.familyCode,
+        provider: 'local',
+        uid: '',
+        emailMasked: localFamily.emailMasked,
+        createdAt: new Date().toISOString()
+      };
+      localStorage.setItem(STORAGE_KEY_SESSION, JSON.stringify(parentSession));
+      return parentSession;
+    },
+    forceExitHandoff() {
+      let isFb = false;
+      try {
+        const raw = JSON.parse(localStorage.getItem(STORAGE_KEY_SESSION) || 'null');
+        isFb = raw?.provider === 'firebase' || raw?.handoffProvider === 'firebase';
+      } catch (e) {}
+      localStorage.removeItem(STORAGE_KEY_SESSION);
+      FirebaseAuthAdapter.clearTokens();
+      if (isFb) {
+        localStorage.removeItem(STORAGE_KEY_FAMILY);
+        localStorage.removeItem(STORAGE_KEY_UNITS);
+      }
+    },
     signOut() {
       let wasFirebase = false;
       try {
@@ -1977,7 +2116,7 @@
   // ==========================================
   // 3. PROGRESSION ENGINE (SVG GRAPH)
   // ==========================================
-  function renderUnitProgression(unit, student) {
+  function renderUnitProgression(unit, student, isStudent = false) {
     const attempts = unit.attempts || [];
     if (attempts.length === 0) {
       return `
@@ -1985,11 +2124,15 @@
           <div class="text-4xl mb-2">🎯</div>
           <h4 class="font-bold text-slate-800 text-lg">No Quiz Attempts Yet</h4>
           <p class="text-slate-500 text-sm max-w-sm mx-auto mb-4">
-            Once ${escapeHtml(student.name)} completes the quiz for this unit, you'll see a complete progression graph showing how their score and pacing improve across Attempt 1, 2, 3, and beyond!
+            ${isStudent
+              ? `Once you complete the quiz for this unit, you'll see a progression graph showing how your score and pacing improve across Attempt 1, 2, 3, and beyond!`
+              : `Once ${escapeHtml(student.name)} completes the quiz for this unit, you'll see a complete progression graph showing how their score and pacing improve across Attempt 1, 2, 3, and beyond!`}
           </p>
-          <button type="button" data-action="start-quiz" data-unit-id="${escapeHtml(unit.id)}" class="px-5 py-2.5 rounded-xl font-bold text-white bg-blue-600 hover:bg-blue-700 shadow-md transition-all active:scale-95">
-            Take First Quiz Attempt
-          </button>
+          ${isStudent ? `
+            <button type="button" data-action="start-quiz" data-unit-id="${escapeHtml(unit.id)}" class="px-5 py-2.5 rounded-xl font-bold text-white bg-blue-600 hover:bg-blue-700 shadow-md transition-all active:scale-95">
+              Take First Quiz Attempt
+            </button>
+          ` : ''}
         </div>
       `;
     }
@@ -2038,7 +2181,11 @@
                 <span>📈</span>
                 <span>Attempt-by-Attempt Score & Pacing Curve</span>
               </h4>
-              <p class="text-xs text-slate-500">Tracking ${escapeHtml(student.name)}'s performance progression across each attempt</p>
+              <p class="text-xs text-slate-500">
+                ${isStudent
+                  ? 'Tracking your performance progression across each attempt'
+                  : `Tracking ${escapeHtml(student.name)}'s performance progression across each attempt`}
+              </p>
             </div>
             <div class="flex items-center gap-2">
               ${hasMultipleAttempts ? `
@@ -2061,8 +2208,10 @@
               <strong class="font-bold text-amber-950">Dad's Pacing Rule of Thumb:</strong> 
               Notice how higher scores consistently align with spending thoughtful seconds per question. 
               ${latestAttempt.pacingVerdict === 'thoughtful' 
-                ? `<span class="font-bold text-emerald-800">${escapeHtml(student.name)} took their time (${formatSeconds(latestAttempt.timeSeconds)}) and showed true mastery!</span>`
-                : `<span class="font-bold text-rose-800">${escapeHtml(student.name)} zoomed quickly (${formatSeconds(latestAttempt.timeSeconds)}). Encourage them to slow down and check their answers on the next attempt!</span>`
+                ? `<span class="font-bold text-emerald-800">${isStudent ? `You took your time (${formatSeconds(latestAttempt.timeSeconds)}) and showed true mastery!` : `${escapeHtml(student.name)} took their time (${formatSeconds(latestAttempt.timeSeconds)}) and showed true mastery!`}</span>`
+                : latestAttempt.pacingVerdict === 'tooFast'
+                  ? `<span class="font-bold text-rose-800">${isStudent ? `You moved pretty fast (${formatSeconds(latestAttempt.timeSeconds)}). Slow down and double-check your answers on the next attempt!` : `${escapeHtml(student.name)} zoomed quickly (${formatSeconds(latestAttempt.timeSeconds)}). Encourage them to slow down and check their answers on the next attempt!`}</span>`
+                  : `<span class="font-bold text-blue-800">${isStudent ? `You kept a steady pace (${formatSeconds(latestAttempt.timeSeconds)}). Take a few extra seconds on tricky questions to push for 100%!` : `${escapeHtml(student.name)} kept a steady pace (${formatSeconds(latestAttempt.timeSeconds)}). Encourage them to double-check tricky questions!`}</span>`
               }
             </div>
           </div>
@@ -3382,6 +3531,8 @@ Return strict raw JSON with:
       this.onComplete = onComplete;
       this.allowShareToDad = options.allowShareToDad !== false;
       this.allowViewProgression = options.allowViewProgression !== false;
+      this.role = options.role || 'student';
+      this.lockedHandoff = !!options.lockedHandoff;
       this.questions = (unit.quizQuestions || []).slice(0, 10);
       this.currentIndex = 0;
       this.score = 0;
@@ -3716,10 +3867,16 @@ Return strict raw JSON with:
           <div class="p-5 rounded-2xl ${isMastery ? 'bg-emerald-50 border border-emerald-200 text-emerald-950' : 'bg-amber-50 border border-amber-200 text-amber-950'} text-left space-y-2">
             <div class="flex items-center gap-2 font-black text-xs uppercase tracking-wider ${isMastery ? 'text-emerald-800' : 'text-amber-800'}">
               <span>👨‍👦</span>
-              <span>Dad's Post-Quiz Report Card</span>
+              <span>${this.role === 'parent' ? 'Parent Preview — Sample Feedback' : "Dad's Post-Quiz Report Card"}</span>
             </div>
             <div class="text-sm font-bold leading-relaxed">"${escapeHtml(att.dadFeedback)}"</div>
           </div>
+
+          ${this.role === 'parent' ? `
+            <div class="p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-xs font-bold text-indigo-800">
+              👀 Parent Preview Mode — This test run was not saved to ${escapeHtml(this.student.name)}'s score history.
+            </div>
+          ` : ''}
 
           <div class="flex flex-col sm:flex-row items-center justify-center gap-3 pt-3">
             ${this.allowViewProgression ? `
@@ -3732,12 +3889,16 @@ Return strict raw JSON with:
             ${this.allowShareToDad ? `
               <button type="button" data-action="share-result-dad" data-unit-id="${escapeHtml(this.unit.id)}" data-attempt-number="${Number(att.attemptNumber)}" class="w-full sm:w-auto px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm shadow-md transition-all active:scale-95 flex items-center justify-center gap-2">
                 <span>💬</span>
-                <span>Text/Send Result to Dad</span>
+                <span>Share Result with Parent</span>
               </button>
             ` : ''}
 
             <button type="button" data-action="start-quiz" data-unit-id="${escapeHtml(this.unit.id)}" class="w-full sm:w-auto px-5 py-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-sm border border-slate-200 transition-all active:scale-95 flex items-center justify-center gap-2">
-              <span>🔄 Retake Quiz</span>
+              <span>🔄 ${this.role === 'parent' ? 'Retake Preview' : 'Retake Quiz'}</span>
+            </button>
+
+            <button type="button" data-action="navigate" data-view="${this.role === 'guest' ? 'sample-study' : 'units'}" class="w-full sm:w-auto px-5 py-3 rounded-xl bg-white hover:bg-slate-50 text-slate-700 font-bold text-sm border border-slate-200 transition-all active:scale-95 flex items-center justify-center gap-2">
+              <span>${this.role === 'guest' ? '← Back to Sample Lesson' : this.role === 'parent' ? '← Back to Units' : '← Back to Practice Area'}</span>
             </button>
           </div>
         </div>
@@ -3806,20 +3967,51 @@ Return strict raw JSON with:
     const diagramType = unit.diagramType || null;
     const packetPages = unit.sourcePages || (unit.sourcePhotoUrl ? [unit.sourcePhotoUrl] : []);
 
+    const isParentSession = session?.role === 'parent';
+    const backLabel = !session ? 'Back to Home' : (isParentSession ? 'Back to Units' : 'Back to Practice Area');
+    const isDraftUnit = unit.status === 'draft';
+
     return `
       <div class="study-session-container space-y-6 max-w-4xl mx-auto">
+        ${isParentSession ? `
+          <div class="no-print p-3.5 rounded-2xl bg-indigo-50 border border-indigo-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div class="font-bold text-indigo-900">
+              👀 Parent Review Mode — Previewing how ${escapeHtml(student.name)} sees this unit.
+            </div>
+            <span class="px-2.5 py-0.5 rounded-full font-black text-[10px] uppercase ${isDraftUnit ? 'bg-amber-100 text-amber-900' : 'bg-emerald-100 text-emerald-800'}">
+              ${isDraftUnit ? '📝 Draft (Hidden from Student)' : '✓ Published'}
+            </span>
+          </div>
+        ` : !session ? `
+          <div class="no-print p-3.5 rounded-2xl bg-amber-50 border border-amber-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div class="font-bold text-amber-900">
+              👀 Sample Lesson Preview — Try the study guide, flashcards &amp; quiz (progress is not saved).
+            </div>
+            <button type="button" data-action="navigate" data-view="parent-auth" class="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-[11px] shadow-sm">
+              Sign Up Free →
+            </button>
+          </div>
+        ` : ''}
+
         <div class="flex items-center justify-between">
           <button type="button" data-action="navigate" data-view="${session ? 'units' : 'home'}" class="inline-flex items-center gap-2 text-sm font-bold text-slate-600 hover:text-slate-900 bg-white px-3.5 py-2 rounded-xl border border-slate-200 shadow-sm transition-all active:scale-95">
-            <span>←</span> ${session ? 'Back to All Homework Units' : 'Back to Home'}
+            <span>←</span> ${backLabel}
           </button>
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2">
             ${packetPages.length > 0 ? `
               <button type="button" data-action="toggle-packet-viewer" class="px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm">
                 <span>📄</span>
                 <span>Original Packet (${packetPages.length} Pages)</span>
               </button>
             ` : ''}
-            ${session?.role === 'parent' ? `
+            <button type="button" data-action="print-unit" class="px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold transition-all flex items-center gap-1 shadow-sm">
+              <span>🖨️</span>
+              <span>Print / PDF</span>
+            </button>
+            ${isParentSession ? `
+              <button type="button" data-action="toggle-unit-status" data-unit-id="${escapeHtml(unit.id)}" class="px-3 py-1.5 rounded-xl border ${isDraftUnit ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100' : 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'} text-xs font-bold transition-all flex items-center gap-1 shadow-sm">
+                <span>${isDraftUnit ? '📝 Draft (Click to Publish)' : '✓ Published'}</span>
+              </button>
               <button type="button" data-action="edit-unit" data-unit-id="${escapeHtml(unit.id)}" class="px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold transition-all flex items-center gap-1 shadow-sm">
                 <span>✏️</span>
                 <span>Edit</span>
@@ -3828,9 +4020,9 @@ Return strict raw JSON with:
                 <span>🗑️</span>
                 <span>Delete</span>
               </button>
-              <button type="button" data-action="copy-share-link" data-unit-id="${escapeHtml(unit.id)}" class="px-3 py-1.5 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm">
+              <button type="button" data-action="copy-share-link" data-unit-id="${escapeHtml(unit.id)}" class="px-3 py-1.5 rounded-xl border ${isDraftUnit ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed' : 'border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700'} text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm" title="${isDraftUnit ? 'Publish unit first to share link' : `Share link with ${escapeHtml(student.name)}`}">
                 <span>📤</span>
-                <span>Send Link to ${escapeHtml(student.name)}</span>
+                <span>Share to ${escapeHtml(student.name)}</span>
               </button>
             ` : ''}
           </div>
@@ -3934,7 +4126,7 @@ Return strict raw JSON with:
           ` : ''}
           <button type="button" data-action="start-quiz" data-unit-id="${escapeHtml(unit.id)}" class="flex-1 min-w-[120px] py-2.5 px-4 rounded-xl text-xs sm:text-sm font-black transition-all flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white shadow-md active:scale-95">
             <span>🎯</span>
-            <span>Take Unit Quiz</span>
+            <span>${isParentSession ? 'Preview Quiz' : 'Take Unit Quiz'}</span>
           </button>
         </div>
 
@@ -4126,9 +4318,9 @@ Return strict raw JSON with:
               </div>
 
               <div class="pt-4 flex items-center justify-between border-t border-slate-100">
-                <span class="text-xs text-slate-500">Know your diagram parts? Take the quiz!</span>
+                <span class="text-xs text-slate-500">${isParentSession ? 'Preview how the diagram quiz works:' : 'Know your diagram parts? Take the quiz!'}</span>
                 <button type="button" data-action="start-quiz" data-unit-id="${escapeHtml(unit.id)}" class="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold shadow-md transition-all active:scale-95 flex items-center gap-2">
-                  <span>Take Diagram Quiz!</span>
+                  <span>${isParentSession ? 'Preview Diagram Quiz' : 'Take Diagram Quiz!'}</span>
                   <span>🎯</span>
                 </button>
               </div>
@@ -4189,7 +4381,7 @@ Return strict raw JSON with:
         this.currentStudentId = this.session.role === 'student'
           ? normalizeStudentId(this.session.studentId)
           : normalizeStudentId(localStorage.getItem(STORAGE_KEY_STUDENT) || this.session.studentId || 'student_es');
-        this.currentView = 'dashboard';
+        this.currentView = this.session.role === 'student' ? 'units' : 'dashboard';
       } else {
         this.currentStudentId = 'student_es';
         this.currentView = 'home';
@@ -4274,19 +4466,29 @@ Return strict raw JSON with:
 
     mergeRemoteUnits(remoteUnits, { studentOnlyId = null } = {}) {
       const localById = new Map((this.units || []).map(u => [u.id, u]));
+      const unitsWithLocalOnlyAttempts = [];
       const merged = (remoteUnits || [])
         .filter(u => !studentOnlyId || u.studentId === studentOnlyId)
         .map((remoteUnit) => {
           const rawLocal = localById.get(remoteUnit.id);
           const localUnit = rawLocal && rawLocal.studentId === remoteUnit.studentId ? rawLocal : null;
+          const remoteKeys = new Set(
+            (Array.isArray(remoteUnit.attempts) ? remoteUnit.attempts : [])
+              .map(a => `${a?.timestamp || ''}|${a?.attemptNumber ?? ''}|${a?.score ?? ''}`)
+          );
           const mergedAttempts = FirestoreSyncClient.mergeAttempts(localUnit?.attempts, remoteUnit.attempts);
+          const hasLocalOnly = mergedAttempts.some(a => !remoteKeys.has(`${a?.timestamp || ''}|${a?.attemptNumber ?? ''}|${a?.score ?? ''}`));
           const preservePages = (!remoteUnit.sourcePages || remoteUnit.sourcePages.length === 0) && localUnit?.sourcePages?.length > 0;
-          return {
+          const finalUnit = {
             ...remoteUnit,
             attempts: mergedAttempts,
             sourcePages: preservePages ? localUnit.sourcePages : remoteUnit.sourcePages,
             sourcePhotoUrl: (!remoteUnit.sourcePhotoUrl && localUnit?.sourcePhotoUrl) ? localUnit.sourcePhotoUrl : remoteUnit.sourcePhotoUrl
           };
+          if (hasLocalOnly) {
+            unitsWithLocalOnlyAttempts.push(finalUnit);
+          }
+          return finalUnit;
         });
       if (studentOnlyId) {
         this.units = merged;
@@ -4294,10 +4496,11 @@ Return strict raw JSON with:
         this.units = merged;
       }
       this.saveUnits();
+      return unitsWithLocalOnlyAttempts;
     }
 
     async syncWithCloud({ silent = false } = {}) {
-      if (!this.session || this.session.provider !== 'firebase' || !this.session.familyCode) return;
+      if (!this.session || this.session.provider !== 'firebase' || !this.session.familyCode || this.session.lockedHandoff) return;
       this.syncStatus = 'syncing';
       if (!silent && this.currentView === 'settings') this.renderCurrentView();
       try {
@@ -4309,7 +4512,12 @@ Return strict raw JSON with:
               this.units.map(u => FirestoreSyncClient.upsertUnit(this.session.familyCode, u, idToken))
             );
           } else {
-            this.mergeRemoteUnits(remoteUnits);
+            const unitsNeedingAttemptPush = this.mergeRemoteUnits(remoteUnits);
+            if (unitsNeedingAttemptPush.length > 0) {
+              await Promise.allSettled(
+                unitsNeedingAttemptPush.map(u => FirestoreSyncClient.syncUnitAttempts(this.session.familyCode, u, idToken))
+              );
+            }
           }
         } else if (this.session.role === 'student') {
           const normId = normalizeStudentId(this.session.studentId);
@@ -4318,20 +4526,24 @@ Return strict raw JSON with:
           this.mergeRemoteUnits(remoteUnits, { studentOnlyId: normId });
         }
         this.syncStatus = 'synced';
-        if (this.currentView !== 'quiz') {
+        const resolvedDeepLink = this.resolvePendingDeepLink();
+        if (!resolvedDeepLink && this.currentView !== 'quiz') {
           this.renderHeader();
           this.renderCurrentView();
         }
         if (!silent) {
           alert('Cloud Sync complete! Units and quiz progress are up to date.');
         }
+        return resolvedDeepLink;
       } catch (err) {
         this.syncStatus = 'offline';
         console.warn('Cloud sync notice:', sanitizeErrorMessage(err?.message));
+        const resolvedDeepLink = this.resolvePendingDeepLink();
         if (!silent) {
           alert(`Cloud sync paused: ${sanitizeErrorMessage(err?.message)}`);
           this.renderCurrentView();
         }
+        return resolvedDeepLink;
       }
     }
 
@@ -4350,20 +4562,22 @@ Return strict raw JSON with:
       if (!this.session && this.isSamplePreview) {
         return INITIAL_UNITS.filter(u => u.studentId === this.currentStudentId);
       }
-      const sId = this.session?.role === 'student'
+      const isStudent = this.session?.role === 'student';
+      const sId = isStudent
         ? normalizeStudentId(this.session.studentId)
         : normalizeStudentId(studentId || this.currentStudentId);
-      return this.units.filter(u => u.studentId === sId);
+      return this.units.filter(u => u.studentId === sId && (!isStudent || u.status !== 'draft'));
     }
 
     getActiveUnit() {
       if (!this.session && this.isSamplePreview) {
         return INITIAL_UNITS.find(u => u.id === this.activeUnitId) || INITIAL_UNITS[0] || null;
       }
-      const scopedId = this.session?.role === 'student'
+      const isStudent = this.session?.role === 'student';
+      const scopedId = isStudent
         ? normalizeStudentId(this.session.studentId)
         : this.currentStudentId;
-      return this.units.find(u => u.id === this.activeUnitId && u.studentId === scopedId) || null;
+      return this.units.find(u => u.id === this.activeUnitId && u.studentId === scopedId && (!isStudent || u.status !== 'draft')) || null;
     }
 
     init() {
@@ -4371,8 +4585,10 @@ Return strict raw JSON with:
       this.bindDelegatedEvents();
       this.renderHeader();
       this.renderCurrentView();
-      if (this.session?.provider === 'firebase') {
+      if (this.session?.provider === 'firebase' && !this.session.lockedHandoff) {
         this.syncWithCloud({ silent: true });
+      } else if (this.session) {
+        this.resolvePendingDeepLink();
       }
     }
 
@@ -4484,7 +4700,7 @@ Return strict raw JSON with:
             this.startPacketAnalysis();
             break;
           case 'confirm-save-unit':
-            this.confirmAndSavePendingUnit();
+            this.confirmAndSavePendingUnit(target.dataset.status || 'published');
             break;
           case 'test-api-key':
             this.testApiKey();
@@ -4561,6 +4777,21 @@ Return strict raw JSON with:
           case 'confirm-delete-unit':
             this.deleteUnit(target.dataset.unitId);
             break;
+          case 'toggle-unit-status':
+            this.toggleUnitStatus(target.dataset.unitId);
+            break;
+          case 'print-unit':
+            window.print();
+            break;
+          case 'handoff-to-student':
+            this.handoffToStudent(target.dataset.studentId);
+            break;
+          case 'open-parent-unlock':
+            this.openParentUnlockModal();
+            break;
+          case 'force-exit-handoff':
+            this.forceExitHandoff();
+            break;
         }
       });
 
@@ -4573,6 +4804,7 @@ Return strict raw JSON with:
         if (action === 'parent-signup') this.handleParentSignUp();
         if (action === 'student-signin') this.handleStudentSignIn();
         if (action === 'edit-unit-form') this.saveEditedUnit(form.dataset.unitId);
+        if (action === 'parent-unlock-form') this.handleParentUnlock();
       });
 
       document.addEventListener('change', (e) => {
@@ -4628,66 +4860,62 @@ Return strict raw JSON with:
         const hash = window.location.hash;
 
         const paramUnitId = urlParams.get('unit');
-        const paramStudent = urlParams.get('student');
-        const hasExplicitStudent = !!paramStudent;
-        const normParamStudent = hasExplicitStudent ? normalizeStudentId(paramStudent) : null;
-
-        if (paramUnitId) {
-          const found = INITIAL_UNITS.find(u => u.id === paramUnitId);
-          if (found && (!hasExplicitStudent || found.studentId === normParamStudent)) {
-            if (this.session && this.session.role === 'student' && found.studentId !== this.session.studentId) {
-              history.replaceState(null, '', window.location.pathname);
-              return;
-            }
-            this.activeUnitId = found.id;
-            this.currentStudentId = found.studentId;
-            if (!this.session) {
-              this.isSamplePreview = true;
-              this.currentView = 'sample-study';
-            } else if (this.session.role === 'parent' || this.session.studentId === found.studentId) {
-              this.currentView = 'study';
-            }
-            history.replaceState(null, '', window.location.pathname);
-            return;
+        if (paramUnitId && /^[A-Za-z0-9_-]{1,120}$/.test(paramUnitId)) {
+          try {
+            sessionStorage.setItem(STORAGE_KEY_DEEP_LINK, paramUnitId);
+          } catch (e) {}
+          if (!this.session) {
+            this.currentView = 'student-auth';
           }
+          history.replaceState(null, '', window.location.pathname);
+          return;
         }
 
         if (hash && hash.includes('unit_data=')) {
-          if (!this.session) {
-            history.replaceState(null, '', window.location.pathname);
-            return;
-          }
-          const base64Str = hash.split('unit_data=')[1];
-          const jsonStr = decodeURIComponent(escape(atob(base64Str)));
-          const rawShared = JSON.parse(jsonStr);
-          const sharedUnit = sanitizeUnitObject(rawShared, this.currentStudentId, true);
-          if (sharedUnit && sharedUnit.id) {
-            if (this.session.role === 'student' && sharedUnit.studentId !== this.session.studentId) {
-              history.replaceState(null, '', window.location.pathname);
-              return;
-            }
-            sharedUnit.attempts = [];
-            const exists = this.units.find(u => u.id === sharedUnit.id);
-            if (!exists) {
-              this.units.unshift(sharedUnit);
-              this.saveUnits();
-            } else if (exists.studentId !== sharedUnit.studentId) {
-              const suffixedId = `${sharedUnit.id}_${sharedUnit.studentId}`;
-              sharedUnit.id = suffixedId;
-              if (!this.units.some(u => u.id === suffixedId)) {
-                this.units.unshift(sharedUnit);
-                this.saveUnits();
-              }
-            }
-            this.activeUnitId = sharedUnit.id;
-            this.currentStudentId = sharedUnit.studentId;
-            this.currentView = 'study';
-            history.replaceState(null, '', window.location.pathname);
-          }
+          history.replaceState(null, '', window.location.pathname);
+          setTimeout(() => {
+            alert('Legacy link format is no longer supported for security. Ask your parent to share a fresh DadWork link or sign in with your Family Code.');
+          }, 150);
         }
       } catch (e) {
         console.warn('Could not parse shared unit from URL:', sanitizeErrorMessage(e?.message));
       }
+    }
+
+    resolvePendingDeepLink() {
+      if (!this.session) return false;
+      let targetUnitId = '';
+      try {
+        targetUnitId = sessionStorage.getItem(STORAGE_KEY_DEEP_LINK) || '';
+        if (!targetUnitId) return false;
+        sessionStorage.removeItem(STORAGE_KEY_DEEP_LINK);
+      } catch (e) {
+        return false;
+      }
+
+      if (!/^[A-Za-z0-9_-]{1,120}$/.test(targetUnitId)) return false;
+
+      const isStudent = this.session.role === 'student';
+      const match = isStudent
+        ? this.units.find(u => u.id === targetUnitId && u.studentId === normalizeStudentId(this.session.studentId) && u.status !== 'draft')
+        : this.units.find(u => u.id === targetUnitId);
+
+      if (match) {
+        if (!isStudent && match.studentId !== this.currentStudentId) {
+          this.currentStudentId = match.studentId;
+          try { localStorage.setItem(STORAGE_KEY_STUDENT, match.studentId); } catch (e) {}
+        }
+        this.activeUnitId = match.id;
+        this.currentView = 'study';
+        this.renderHeader();
+        this.renderCurrentView();
+        return true;
+      }
+
+      setTimeout(() => {
+        alert('That study unit is not available in your current profile. Check your Practice Area or ask your parent.');
+      }, 150);
+      return false;
     }
 
     switchStudent(studentId) {
@@ -4711,6 +4939,10 @@ Return strict raw JSON with:
     }
 
     signOut() {
+      if (this.session?.lockedHandoff) {
+        this.openParentUnlockModal();
+        return;
+      }
       const wasFirebase = this.session?.provider === 'firebase';
       if (this.activeQuizRunner) {
         this.activeQuizRunner.stopTimer();
@@ -4730,6 +4962,116 @@ Return strict raw JSON with:
       this.renderCurrentView();
     }
 
+    async handoffToStudent(targetStudentId = null) {
+      if (!this.session || this.session.role !== 'parent') return;
+      const sId = normalizeStudentId(targetStudentId || this.currentStudentId);
+      if (this.session.provider === 'firebase') {
+        await this.syncWithCloud({ silent: true }).catch(() => {});
+      }
+      this.session = DadWorkAuth.enterStudentHandoff(sId, this.session);
+      this.currentStudentId = sId;
+      this.selectedSubjectFilter = 'ALL';
+      this.activeUnitId = null;
+      this.packetPages = [];
+      window._pendingNewUnit = null;
+      if (this.activeQuizRunner) {
+        this.activeQuizRunner.stopTimer();
+        this.activeQuizRunner = null;
+      }
+      this.currentView = 'units';
+      this.renderHeader();
+      this.renderCurrentView();
+    }
+
+    openParentUnlockModal() {
+      if (!this.session?.lockedHandoff) return;
+      const masked = this.session.handoffParentEmailMasked || '';
+      const isLocalDemo = this.session.handoffProvider === 'local' && this.session.handoffFamilyCode === 'DAD-2026';
+
+      this.openModal(`
+        <form data-submit-action="parent-unlock-form" class="space-y-4">
+          <div class="flex items-center gap-2.5">
+            <span class="text-2xl">🔒</span>
+            <div>
+              <h3 class="text-lg font-black text-slate-900">Hand Back to Parent</h3>
+              <p class="text-xs text-slate-500">Enter your parent email and password to unlock Parent Controls.</p>
+            </div>
+          </div>
+
+          ${masked ? `
+            <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-600">
+              Locked by parent: <span class="font-mono font-bold text-slate-800">${escapeHtml(masked)}</span>
+            </div>
+          ` : ''}
+
+          <div id="parent-unlock-error" class="hidden p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-800"></div>
+
+          <div>
+            <label class="block text-xs font-bold text-slate-700 mb-1">Parent Email</label>
+            <input type="email" id="unlock-parent-email" required value="${isLocalDemo ? 'parent@dadwork.test' : ''}" placeholder="parent@example.com"
+                   class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          </div>
+
+          <div>
+            <label class="block text-xs font-bold text-slate-700 mb-1">Parent Password</label>
+            <input type="password" id="unlock-parent-password" required placeholder="••••••••"
+                   class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-2">
+            <button type="button" data-action="force-exit-handoff" class="text-[11px] font-bold text-slate-400 hover:text-rose-600">
+              Forgot password? Full Sign Out
+            </button>
+            <div class="flex items-center gap-2">
+              <button type="button" data-action="close-modal" class="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50">
+                Stay in Student Mode
+              </button>
+              <button type="submit" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black shadow-sm">
+                Unlock Parent Mode
+              </button>
+            </div>
+          </div>
+        </form>
+      `);
+    }
+
+    async handleParentUnlock() {
+      const errBox = document.getElementById('parent-unlock-error');
+      try {
+        const email = document.getElementById('unlock-parent-email')?.value || '';
+        const password = document.getElementById('unlock-parent-password')?.value || '';
+        this.session = await DadWorkAuth.unlockParentFromHandoff({ email, password });
+        this.closeModal();
+        if (this.session.provider === 'firebase') {
+          await this.syncWithCloud({ silent: true });
+        }
+        this.navigate('dashboard');
+      } catch (err) {
+        if (errBox) {
+          errBox.textContent = sanitizeErrorMessage(err?.message);
+          errBox.classList.remove('hidden');
+        }
+      }
+    }
+
+    forceExitHandoff() {
+      if (!confirm('Sign out completely and return to the Home page? Any unsynced Firebase changes on this device will be cleared.')) {
+        return;
+      }
+      if (this.activeQuizRunner) {
+        this.activeQuizRunner.stopTimer();
+        this.activeQuizRunner = null;
+      }
+      DadWorkAuth.forceExitHandoff();
+      this.session = null;
+      this.units = [];
+      this.activeUnitId = null;
+      this.closeModal();
+      this.currentView = 'home';
+      this.renderHeader();
+      this.renderCurrentView();
+    }
+
     openSampleStudy() {
       this.isSamplePreview = true;
       this.activeUnitId = INITIAL_UNITS[0].id;
@@ -4743,7 +5085,7 @@ Return strict raw JSON with:
         this.activeQuizRunner = null;
       }
       if (!this.isViewAllowed(viewName)) {
-        viewName = this.session ? 'dashboard' : 'home';
+        viewName = this.session ? (this.session.role === 'student' ? 'units' : 'dashboard') : 'home';
       }
       if (viewName !== 'sample-study' && viewName !== 'quiz') {
         this.isSamplePreview = false;
@@ -4804,7 +5146,7 @@ Return strict raw JSON with:
 
       headerContainer.innerHTML = `
         <div class="max-w-6xl mx-auto px-4 py-3 flex flex-col sm:flex-row items-center justify-between gap-3">
-          <div class="flex items-center gap-3 cursor-pointer" data-action="navigate" data-view="dashboard">
+          <div class="flex items-center gap-3 cursor-pointer" data-action="navigate" data-view="${isParent ? 'dashboard' : 'units'}">
             <div class="w-10 h-10 rounded-2xl bg-gradient-to-tr from-indigo-600 to-blue-500 text-white flex items-center justify-center font-black text-xl shadow-md">
               👨‍👦
             </div>
@@ -4815,7 +5157,7 @@ Return strict raw JSON with:
                   ${isParent ? 'Parent Portal' : 'Student Portal'}
                 </span>
               </div>
-              <div class="text-[11px] text-slate-500 font-medium">Multi-Page Packets, Diagrams &amp; Dad Humor</div>
+              <div class="text-[11px] text-slate-500 font-medium">${isParent ? 'Multi-Page Packets, Diagrams &amp; Progress' : 'Study Guides, Diagrams &amp; Paced Quizzes'}</div>
             </div>
           </div>
 
@@ -4837,6 +5179,13 @@ Return strict raw JSON with:
                 <span>📷</span>
                 <span>Add Homework Packet</span>
               </button>
+
+              <button type="button" data-action="handoff-to-student" data-student-id="${escapeHtml(student.id)}"
+                      class="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold shadow-md transition-all active:scale-95 flex items-center gap-1.5"
+                      title="Lock parent controls and hand device to ${escapeHtml(student.name)}">
+                <span>📱</span>
+                <span>Hand to Child</span>
+              </button>
             ` : `
               <div class="flex items-center gap-2 px-3 py-1.5 rounded-xl border border-amber-200 bg-amber-50 text-xs font-bold text-amber-900">
                 <span class="text-base">${student.theme.avatarEmoji}</span>
@@ -4844,24 +5193,43 @@ Return strict raw JSON with:
               </div>
             `}
 
-            <button type="button" data-action="sign-out" class="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-rose-50 hover:text-rose-700 text-slate-600 text-xs font-bold transition-all">
-              Sign Out
-            </button>
+            ${this.session.lockedHandoff ? `
+              <button type="button" data-action="open-parent-unlock" class="px-3 py-2 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-black transition-all flex items-center gap-1.5">
+                <span>🔒</span>
+                <span>Hand Back to Parent</span>
+              </button>
+            ` : `
+              <button type="button" data-action="sign-out" class="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-rose-50 hover:text-rose-700 text-slate-600 text-xs font-bold transition-all">
+                Sign Out
+              </button>
+            `}
           </div>
         </div>
 
         <div class="border-t border-slate-200/80 bg-white">
           <div class="max-w-6xl mx-auto px-4 flex items-center justify-between overflow-x-auto text-xs font-bold">
             <div class="flex items-center gap-1 py-1">
-              <button type="button" data-action="navigate" data-view="dashboard" class="nav-tab px-3 py-2 rounded-lg transition-all ${this.currentView === 'dashboard' ? 'text-indigo-600 bg-indigo-50 font-black' : 'text-slate-600 hover:text-slate-900'}">
-                📊 Dashboard
-              </button>
-              <button type="button" data-action="navigate" data-view="units" class="nav-tab px-3 py-2 rounded-lg transition-all ${this.currentView === 'units' || this.currentView === 'study' ? 'text-indigo-600 bg-indigo-50 font-black' : 'text-slate-600 hover:text-slate-900'}">
-                📚 ${escapeHtml(student.name)}'s Units
-              </button>
-              <button type="button" data-action="navigate" data-view="jokes" class="nav-tab px-3 py-2 rounded-lg transition-all ${this.currentView === 'jokes' ? 'text-indigo-600 bg-indigo-50 font-black' : 'text-slate-600 hover:text-slate-900'}">
-                😂 Dad Joke Locker
-              </button>
+              ${isParent ? `
+                <button type="button" data-action="navigate" data-view="dashboard" class="nav-tab px-3 py-2 rounded-lg transition-all ${this.currentView === 'dashboard' ? 'text-indigo-600 bg-indigo-50 font-black' : 'text-slate-600 hover:text-slate-900'}">
+                  📊 Dashboard
+                </button>
+                <button type="button" data-action="navigate" data-view="units" class="nav-tab px-3 py-2 rounded-lg transition-all ${this.currentView === 'units' || this.currentView === 'study' ? 'text-indigo-600 bg-indigo-50 font-black' : 'text-slate-600 hover:text-slate-900'}">
+                  📚 ${escapeHtml(student.name)}'s Units
+                </button>
+                <button type="button" data-action="navigate" data-view="jokes" class="nav-tab px-3 py-2 rounded-lg transition-all ${this.currentView === 'jokes' ? 'text-indigo-600 bg-indigo-50 font-black' : 'text-slate-600 hover:text-slate-900'}">
+                  😂 Rewards Preview
+                </button>
+              ` : `
+                <button type="button" data-action="navigate" data-view="units" class="nav-tab px-3 py-2 rounded-lg transition-all ${this.currentView === 'units' || this.currentView === 'study' ? 'text-indigo-600 bg-indigo-50 font-black' : 'text-slate-600 hover:text-slate-900'}">
+                  🎯 Practice Area
+                </button>
+                <button type="button" data-action="navigate" data-view="dashboard" class="nav-tab px-3 py-2 rounded-lg transition-all ${this.currentView === 'dashboard' ? 'text-indigo-600 bg-indigo-50 font-black' : 'text-slate-600 hover:text-slate-900'}">
+                  📊 My Progress
+                </button>
+                <button type="button" data-action="navigate" data-view="jokes" class="nav-tab px-3 py-2 rounded-lg transition-all ${this.currentView === 'jokes' ? 'text-indigo-600 bg-indigo-50 font-black' : 'text-slate-600 hover:text-slate-900'}">
+                  😂 Dad Joke Locker
+                </button>
+              `}
             </div>
 
             ${isParent ? `
@@ -4965,9 +5333,9 @@ Return strict raw JSON with:
                 </button>
               </div>
 
-              ${this.session?.role === 'parent' && hasDemoFamily ? `
+              ${this.session?.role === 'parent' ? `
                 <div class="text-xs text-indigo-200 pt-1">
-                  ✓ Family account active on this device (Code: <span class="font-mono font-bold text-white">${escapeHtml(summary.familyCode)}</span>) — ready for Parent or Student sign-in.
+                  ✓ Signed in as Parent${hasDemoFamily ? ` (Family Code: <span class="font-mono font-bold text-white">${escapeHtml(summary.familyCode)}</span>)` : ''} — <button type="button" data-action="navigate" data-view="dashboard" class="underline font-bold text-white hover:text-indigo-100">Go to Dashboard →</button>
                 </div>
               ` : ''}
             </div>
@@ -5001,7 +5369,7 @@ Return strict raw JSON with:
                 <div class="w-11 h-11 rounded-2xl bg-emerald-100 text-emerald-800 flex items-center justify-center text-2xl">📈</div>
                 <h3 class="font-black text-slate-900 text-base">3. Paced Quizzes &amp; Growth</h3>
                 <p class="text-xs text-slate-600 leading-relaxed">
-                  Students take quizzes in their own locked-down portal. DadWork rewards thoughtful pacing over rushing and tracks score growth across attempts.
+                  Students take quizzes in their own kid-safe portal. DadWork rewards thoughtful pacing over rushing and tracks score growth across attempts.
                 </p>
               </div>
             </div>
@@ -5037,8 +5405,8 @@ Return strict raw JSON with:
                 <div class="text-slate-500">Students cannot access uploads, settings, or sibling data.</div>
               </div>
               <div class="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-1">
-                <div class="font-black text-slate-900">✓ Firebase-Ready Auth</div>
-                <div class="text-slate-500">Connects to Firebase Auth &amp; Firestore for cloud sync.</div>
+                <div class="font-black text-slate-900">✓ Cloud Sync Across Devices</div>
+                <div class="text-slate-500">Sync study units and quiz growth securely between parent and student devices.</div>
               </div>
             </div>
           </section>
@@ -5061,7 +5429,7 @@ Return strict raw JSON with:
               <div class="text-3xl">👨‍👩‍👧‍👦</div>
               <h1 class="text-xl font-black text-slate-900">Parent / Guardian Portal</h1>
               <p class="text-xs text-slate-500">
-                Auth Mode: <span class="font-bold text-indigo-600">${summary.provider === 'firebase' ? 'Firebase Auth Connected' : 'Local Demo Auth (Firebase-Ready)'}</span>
+                Status: <span class="font-bold text-indigo-600">${summary.provider === 'firebase' ? '☁️ Cloud Sync Active' : 'Local Demo Mode'}</span>
               </p>
             </div>
 
@@ -5214,10 +5582,13 @@ Return strict raw JSON with:
         const password = document.getElementById('parent-signin-password')?.value || '';
         this.session = await DadWorkAuth.signInParent({ email, password });
         this.currentStudentId = normalizeStudentId(localStorage.getItem(STORAGE_KEY_STUDENT) || 'student_es');
+        let resolved = false;
         if (this.session?.provider === 'firebase') {
-          await this.syncWithCloud({ silent: true });
+          resolved = !!(await this.syncWithCloud({ silent: true }));
         }
-        this.navigate('dashboard');
+        if (!resolved && !this.resolvePendingDeepLink()) {
+          this.navigate('dashboard');
+        }
       } catch (err) {
         if (errBox) {
           errBox.textContent = sanitizeErrorMessage(err?.message);
@@ -5242,7 +5613,9 @@ Return strict raw JSON with:
         if (this.session?.provider === 'firebase') {
           this.syncStatus = 'synced';
         }
-        this.navigate('dashboard');
+        if (!this.resolvePendingDeepLink()) {
+          this.navigate('dashboard');
+        }
       } catch (err) {
         if (errBox) {
           errBox.textContent = sanitizeErrorMessage(err?.message);
@@ -5260,10 +5633,13 @@ Return strict raw JSON with:
         this.session = await DadWorkAuth.signInStudent({ familyCode, studentId, pin });
         this.currentStudentId = this.session.studentId;
         localStorage.setItem(STORAGE_KEY_STUDENT, this.currentStudentId);
+        let resolved = false;
         if (this.session?.provider === 'firebase') {
-          await this.syncWithCloud({ silent: true });
+          resolved = !!(await this.syncWithCloud({ silent: true }));
         }
-        this.navigate('dashboard');
+        if (!resolved && !this.resolvePendingDeepLink()) {
+          this.navigate('units');
+        }
       } catch (err) {
         if (errBox) {
           errBox.textContent = sanitizeErrorMessage(err?.message);
@@ -5326,6 +5702,7 @@ Return strict raw JSON with:
       });
 
       const avgScore = scoredAttemptsCount > 0 ? Math.round(totalScoreSum / scoredAttemptsCount) : 0;
+      const isParent = this.session?.role === 'parent';
       const randomWelcome = student.dialogue.welcome[Math.floor(Math.random() * student.dialogue.welcome.length)];
 
       return `
@@ -5334,13 +5711,15 @@ Return strict raw JSON with:
             <div class="relative z-10 max-w-2xl space-y-2">
               <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/20 backdrop-blur-md text-xs font-black uppercase tracking-wider">
                 <span>${student.theme.avatarEmoji}</span>
-                <span>${escapeHtml(student.name)} • ${escapeHtml(student.theme.favoriteTag)}</span>
+                <span>${isParent ? `Parent Overview • ${escapeHtml(student.name)} (${escapeHtml(student.gradeLevel)})` : `${escapeHtml(student.name)} • ${escapeHtml(student.theme.favoriteTag)}`}</span>
               </div>
               <h1 class="text-2xl sm:text-3xl font-black tracking-tight leading-tight">
-                ${randomWelcome}
+                ${isParent ? `Managing ${escapeHtml(student.name)}'s Study Units &amp; Progress` : randomWelcome}
               </h1>
               <p class="text-xs sm:text-sm text-white/90 leading-relaxed pt-1">
-                Dad is in your corner! Explore diagrams, practice flashcards, and take quizzes without rushing to unlock new dad jokes!
+                ${isParent
+                  ? 'Upload new homework packets, review or publish draft units, track quiz pacing, or hand off this device.'
+                  : 'Dad is in your corner! Explore diagrams, practice flashcards, and take quizzes without rushing to unlock new dad jokes!'}
               </p>
             </div>
             <div class="absolute -right-4 -bottom-6 text-9xl opacity-20 select-none pointer-events-none">
@@ -5360,7 +5739,7 @@ Return strict raw JSON with:
               <div class="text-2xl sm:text-3xl font-black ${avgScore >= 80 ? 'text-emerald-600' : 'text-amber-600'} mt-1">
                 ${avgScore}%
               </div>
-              <div class="text-xs text-slate-500 mt-0.5">Across all attempts</div>
+              <div class="text-xs text-slate-500 mt-0.5">Latest score per unit</div>
             </div>
 
             <div class="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 shadow-sm">
@@ -5374,7 +5753,7 @@ Return strict raw JSON with:
               <div class="text-2xl sm:text-3xl font-black text-amber-500 mt-1">
                 ${student.dadJokes.filter(j => j.unlocked).length} / ${student.dadJokes.length}
               </div>
-              <div class="text-xs text-slate-500 mt-0.5">Score 80%+ to unlock</div>
+              <div class="text-xs text-slate-500 mt-0.5">${isParent ? 'Unlocked by 80%+ quiz scores' : 'Score 80%+ to unlock'}</div>
             </div>
           </div>
 
@@ -5383,11 +5762,11 @@ Return strict raw JSON with:
               <div>
                 <h2 class="text-lg font-black text-slate-900 flex items-center gap-2">
                   <span>📚</span>
-                  <span>Active Units & Progression Graphs</span>
+                  <span>Active Units &amp; Progression Graphs</span>
                 </h2>
                 <p class="text-xs text-slate-500">Includes visual biology diagrams, math equations, and spelling units.</p>
               </div>
-              ${this.session?.role === 'parent' ? `
+              ${isParent ? `
                 <button type="button" data-action="navigate" data-view="upload" class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs transition-all active:scale-95 flex items-center gap-1.5 self-start sm:self-auto">
                   <span>+</span>
                   <span>Snap / Upload Multi-Page Packet</span>
@@ -5396,75 +5775,77 @@ Return strict raw JSON with:
             </div>
 
             <div class="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
-              ${units.map(unit => {
-                const atts = unit.attempts || [];
-                const latest = atts[atts.length - 1];
-                const first = atts[0];
-                const growth = latest && first ? (latest.percentage - first.percentage) : 0;
-                const pageCount = unit.sourcePages ? unit.sourcePages.length : (unit.sourcePhotoUrl ? 1 : 0);
-                const safeUnitId = escapeHtml(unit.id);
+              ${units.map(unit => this.renderUnitCardHtml(unit, isParent)).join('')}
+            </div>
+          </div>
+        </div>
+      `;
+    }
 
-                return `
-                  <div class="p-5 rounded-2xl border border-slate-200 hover:border-indigo-400 hover:shadow-md transition-all bg-white flex flex-col justify-between space-y-4">
-                    <div>
-                      <div class="flex items-center justify-between mb-2">
-                        <div class="flex items-center gap-1.5">
-                          <span class="text-[10px] font-black uppercase tracking-wider px-2.5 py-1 rounded-full ${unit.subject === 'Math' ? 'bg-indigo-100 text-indigo-700' : unit.subject === 'Spelling' ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-800'}">
-                            ${escapeHtml(unit.subject)}
-                          </span>
-                          ${unit.diagramType ? `<span class="text-[10px] font-black uppercase bg-purple-100 text-purple-700 px-2 py-0.5 rounded-full">🔬 Diagram</span>` : ''}
-                        </div>
-                        <div class="flex items-center gap-2">
-                          ${pageCount > 1 ? `<span class="text-[10px] font-bold bg-slate-100 text-slate-600 px-2 py-0.5 rounded-md">📄 ${pageCount} Pages</span>` : ''}
-                          <span class="text-xs text-slate-400 font-medium">${escapeHtml(unit.dateAdded)}</span>
-                        </div>
-                      </div>
+    classifyPracticeBucket(unit) {
+      const atts = Array.isArray(unit?.attempts) ? unit.attempts : [];
+      if (atts.length === 0) return 'new';
+      const bestPct = Math.max(...atts.map(a => Math.min(100, Math.max(0, Number(a?.percentage) || 0))));
+      return bestPct >= 80 ? 'mastered' : 'in_progress';
+    }
 
-                      <h3 class="font-extrabold text-slate-900 text-base leading-snug hover:text-indigo-600 cursor-pointer" data-action="open-study" data-unit-id="${safeUnitId}">
-                        ${escapeHtml(unit.title)}
-                      </h3>
-                      <p class="text-xs text-slate-500 line-clamp-2 mt-1">${escapeHtml(unit.studyGuide?.summary || unit.notes || 'Interactive homework unit.')}</p>
-                    </div>
+    renderUnitCardHtml(unit, isParent) {
+      const atts = unit.attempts || [];
+      const latest = atts[atts.length - 1];
+      const safeUnitId = escapeHtml(unit.id);
+      const isDraft = unit.status === 'draft';
 
-                    <div class="pt-3 border-t border-slate-100 flex items-center justify-between">
-                      <div>
-                        ${latest ? `
-                          <div class="flex items-center gap-2">
-                            <span class="text-sm font-black ${latest.percentage >= 80 ? 'text-emerald-600' : 'text-amber-600'}">${Number(latest.percentage)}%</span>
-                            <span class="text-xs text-slate-400">(${Number(latest.score)}/${Number(latest.total)})</span>
-                            ${growth > 0 ? `<span class="text-[10px] font-black text-emerald-700 bg-emerald-100 px-1.5 py-0.5 rounded">▲ +${growth}%</span>` : ''}
-                          </div>
-                          <div class="text-[10px] text-slate-400 mt-0.5">${atts.length} attempt${atts.length > 1 ? 's' : ''} logged</div>
-                        ` : `
-                          <span class="text-xs text-slate-400 italic">No attempts yet</span>
-                        `}
-                      </div>
+      return `
+        <div class="bg-white rounded-2xl p-5 border ${isDraft ? 'border-amber-300 bg-amber-50/20' : 'border-slate-200'} hover:border-indigo-400 hover:shadow-md transition-all flex flex-col justify-between space-y-4">
+          <div>
+            <div class="flex items-center justify-between mb-2">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full ${unit.subject === 'Math' ? 'bg-indigo-100 text-indigo-700' : unit.subject === 'Spelling' ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-800'}">
+                  ${escapeHtml(unit.subject)}
+                </span>
+                ${unit.diagramType ? `<span class="text-[10px] font-black uppercase bg-purple-100 text-purple-700 px-2 py-0.5 rounded-full">🔬 Diagram</span>` : ''}
+                ${isParent ? `
+                  <button type="button" data-action="toggle-unit-status" data-unit-id="${safeUnitId}" class="text-[10px] font-black uppercase px-2 py-0.5 rounded-full border transition-all ${isDraft ? 'bg-amber-100 border-amber-300 text-amber-900 hover:bg-amber-200' : 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100'}" title="Click to toggle Draft / Published">
+                    ${isDraft ? '📝 Draft' : '✓ Published'}
+                  </button>
+                ` : ''}
+              </div>
+              <span class="text-[11px] text-slate-400 font-medium">${escapeHtml(unit.dateAdded)}</span>
+            </div>
+            <h3 class="font-extrabold text-slate-900 text-base leading-snug cursor-pointer hover:text-indigo-600" data-action="open-study" data-unit-id="${safeUnitId}">
+              ${escapeHtml(unit.title)}
+            </h3>
+            <p class="text-xs text-slate-500 line-clamp-2 mt-1.5">${escapeHtml(unit.studyGuide?.summary || unit.notes || 'Homework unit')}</p>
+          </div>
 
-                      <div class="flex items-center gap-2">
-                        ${this.session?.role === 'parent' ? `
-                          <button type="button" data-action="edit-unit" data-unit-id="${safeUnitId}" class="px-2 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="Edit unit details">
-                            ✏️
-                          </button>
-                          <button type="button" data-action="delete-unit" data-unit-id="${safeUnitId}" class="px-2 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-xs font-bold text-rose-700 transition-all" title="Delete unit">
-                            🗑️
-                          </button>
-                          <button type="button" data-action="copy-share-link" data-unit-id="${safeUnitId}" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="Copy link to send to ${escapeHtml(student.name)}">
-                            📤 Send Link
-                          </button>
-                        ` : ''}
-                        ${atts.length > 0 ? `
-                          <button type="button" data-action="view-progression" data-unit-id="${safeUnitId}" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="View progression curve">
-                            📈 Graph
-                          </button>
-                        ` : ''}
-                        <button type="button" data-action="open-study" data-unit-id="${safeUnitId}" class="px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition-all">
-                          Study →
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                `;
-              }).join('')}
+          <div class="pt-3 border-t border-slate-100 flex items-center justify-between">
+            <div class="text-xs">
+              ${latest ? `
+                <span class="font-black ${latest.percentage >= 80 ? 'text-emerald-600' : 'text-amber-600'}">${Number(latest.percentage)}%</span>
+                <span class="text-slate-400 text-[11px]">(${atts.length} ${atts.length === 1 ? 'try' : 'tries'})</span>
+              ` : '<span class="text-slate-400 italic">Not taken yet</span>'}
+            </div>
+
+            <div class="flex items-center gap-1.5">
+              ${isParent ? `
+                <button type="button" data-action="edit-unit" data-unit-id="${safeUnitId}" class="px-2 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="Edit unit details">
+                  ✏️
+                </button>
+                <button type="button" data-action="delete-unit" data-unit-id="${safeUnitId}" class="px-2 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-xs font-bold text-rose-700 transition-all" title="Delete unit">
+                  🗑️
+                </button>
+                <button type="button" data-action="copy-share-link" data-unit-id="${safeUnitId}" class="px-2.5 py-1.5 rounded-lg border ${isDraft ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed' : 'border-slate-200 hover:bg-slate-50 text-slate-700'} text-xs font-bold transition-all" title="${isDraft ? 'Publish unit first to share link' : 'Share link with student'}" aria-label="Share unit link">
+                  📤
+                </button>
+              ` : ''}
+              ${atts.length > 0 ? `
+                <button type="button" data-action="view-progression" data-unit-id="${safeUnitId}" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="View progression curve">
+                  📈
+                </button>
+              ` : ''}
+              <button type="button" data-action="open-study" data-unit-id="${safeUnitId}" class="px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition-all">
+                ${isParent ? '👁️ Preview →' : 'Study →'}
+              </button>
             </div>
           </div>
         </div>
@@ -5474,25 +5855,79 @@ Return strict raw JSON with:
     renderUnitsList() {
       const student = this.getStudent();
       const units = this.getStudentUnits();
-      const subjects = ['ALL', 'Math', 'Spelling', 'Vocabulary', 'Science', 'Social Studies'];
+      const isParent = this.session?.role === 'parent';
+      const subjects = ['ALL', 'Math', 'Spelling', 'Vocabulary', 'Science', 'Social Studies', 'Reading', 'Writing', 'General Studies'];
 
-      const filtered = this.selectedSubjectFilter === 'ALL' 
-        ? units 
+      const filtered = this.selectedSubjectFilter === 'ALL'
+        ? units
         : units.filter(u => u.subject.toLowerCase() === this.selectedSubjectFilter.toLowerCase());
+
+      if (!isParent) {
+        const newUnits = filtered.filter(u => this.classifyPracticeBucket(u) === 'new');
+        const inProgressUnits = filtered.filter(u => this.classifyPracticeBucket(u) === 'in_progress');
+        const masteredUnits = filtered.filter(u => this.classifyPracticeBucket(u) === 'mastered');
+
+        const renderBucket = (title, emoji, badgeClass, items, emptyText) => `
+          <section class="space-y-3">
+            <div class="flex items-center justify-between">
+              <h2 class="text-sm sm:text-base font-black text-slate-900 flex items-center gap-2">
+                <span>${emoji}</span>
+                <span>${title}</span>
+                <span class="px-2 py-0.5 rounded-full text-[11px] font-black ${badgeClass}">${items.length}</span>
+              </h2>
+            </div>
+            ${items.length > 0 ? `
+              <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                ${items.map(u => this.renderUnitCardHtml(u, false)).join('')}
+              </div>
+            ` : `
+              <div class="p-4 rounded-2xl border border-dashed border-slate-200 bg-white/60 text-xs text-slate-400 text-center">
+                ${emptyText}
+              </div>
+            `}
+          </section>
+        `;
+
+        return `
+          <div class="space-y-6 max-w-6xl mx-auto">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h1 class="text-2xl font-black text-slate-900">🎯 ${escapeHtml(student.name)}'s Practice Area</h1>
+                <p class="text-xs text-slate-500">Pick a unit to study, practice flashcards, or take a quiz. Score 80%+ to master it!</p>
+              </div>
+              ${this.session?.lockedHandoff ? `
+                <div class="px-3.5 py-2 rounded-xl bg-amber-50 border border-amber-200 text-xs font-bold text-amber-900">
+                  📱 Study Mode — Hand this device back to your parent when you're done!
+                </div>
+              ` : ''}
+            </div>
+
+            <div class="flex items-center gap-2 overflow-x-auto pb-1">
+              ${subjects.map(s => `
+                <button type="button" data-action="set-subject-filter" data-subject="${escapeHtml(s)}" class="px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${this.selectedSubjectFilter === s ? 'bg-indigo-600 text-white shadow-sm' : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'}">
+                  ${escapeHtml(s)}
+                </button>
+              `).join('')}
+            </div>
+
+            ${renderBucket('New / To Do', '🆕', 'bg-indigo-100 text-indigo-800', newUnits, 'No new units waiting right now.')}
+            ${renderBucket('In Progress', '📝', 'bg-amber-100 text-amber-800', inProgressUnits, 'No units in progress yet—start any unit above!')}
+            ${renderBucket('Mastered (80%+)', '🏆', 'bg-emerald-100 text-emerald-800', masteredUnits, 'Score 80% or higher on a quiz to move units here!')}
+          </div>
+        `;
+      }
 
       return `
         <div class="space-y-6 max-w-6xl mx-auto">
           <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div>
               <h1 class="text-2xl font-black text-slate-900">${escapeHtml(student.name)}'s Homework Units</h1>
-              <p class="text-xs text-slate-500">Captured study guides, memorization decks, and quizzes.</p>
+              <p class="text-xs text-slate-500">Captured study guides, memorization decks, and quizzes. Toggle Draft vs. Published anytime.</p>
             </div>
-            ${this.session?.role === 'parent' ? `
-              <button type="button" data-action="navigate" data-view="upload" class="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-md transition-all active:scale-95 flex items-center gap-2 self-start sm:self-auto">
-                <span>📷</span>
-                <span>Snap / Upload Multi-Page Packet</span>
-              </button>
-            ` : ''}
+            <button type="button" data-action="navigate" data-view="upload" class="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-md transition-all active:scale-95 flex items-center gap-2 self-start sm:self-auto">
+              <span>📷</span>
+              <span>Snap / Upload Multi-Page Packet</span>
+            </button>
           </div>
 
           <div class="flex items-center gap-2 overflow-x-auto pb-1">
@@ -5504,62 +5939,9 @@ Return strict raw JSON with:
           </div>
 
           <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            ${filtered.map(unit => {
-              const atts = unit.attempts || [];
-              const latest = atts[atts.length - 1];
-              const safeUnitId = escapeHtml(unit.id);
-
-              return `
-                <div class="bg-white rounded-2xl p-5 border border-slate-200 hover:border-indigo-400 hover:shadow-md transition-all flex flex-col justify-between space-y-4">
-                  <div>
-                    <div class="flex items-center justify-between mb-2">
-                      <div class="flex items-center gap-1.5">
-                        <span class="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full ${unit.subject === 'Math' ? 'bg-indigo-100 text-indigo-700' : unit.subject === 'Spelling' ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-800'}">
-                          ${escapeHtml(unit.subject)}
-                        </span>
-                        ${unit.diagramType ? `<span class="text-[10px] font-black uppercase bg-purple-100 text-purple-700 px-2 py-0.5 rounded-full">🔬 Diagram</span>` : ''}
-                      </div>
-                      <span class="text-[11px] text-slate-400 font-medium">${escapeHtml(unit.dateAdded)}</span>
-                    </div>
-                    <h3 class="font-extrabold text-slate-900 text-base leading-snug cursor-pointer hover:text-indigo-600" data-action="open-study" data-unit-id="${safeUnitId}">
-                      ${escapeHtml(unit.title)}
-                    </h3>
-                    <p class="text-xs text-slate-500 line-clamp-2 mt-1.5">${escapeHtml(unit.studyGuide?.summary || unit.notes || 'Homework unit')}</p>
-                  </div>
-
-                  <div class="pt-3 border-t border-slate-100 flex items-center justify-between">
-                    <div class="text-xs">
-                      ${latest ? `
-                        <span class="font-black ${latest.percentage >= 80 ? 'text-emerald-600' : 'text-amber-600'}">${Number(latest.percentage)}%</span>
-                        <span class="text-slate-400 text-[11px]">(${atts.length} try)</span>
-                      ` : '<span class="text-slate-400 italic">Not taken yet</span>'}
-                    </div>
-
-                    <div class="flex items-center gap-1.5">
-                      ${this.session?.role === 'parent' ? `
-                        <button type="button" data-action="edit-unit" data-unit-id="${safeUnitId}" class="px-2 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="Edit unit details">
-                          ✏️
-                        </button>
-                        <button type="button" data-action="delete-unit" data-unit-id="${safeUnitId}" class="px-2 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-xs font-bold text-rose-700 transition-all" title="Delete unit">
-                          🗑️
-                        </button>
-                        <button type="button" data-action="copy-share-link" data-unit-id="${safeUnitId}" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="Copy shareable link">
-                          📤
-                        </button>
-                      ` : ''}
-                      ${atts.length > 0 ? `
-                        <button type="button" data-action="view-progression" data-unit-id="${safeUnitId}" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 transition-all" title="View progression curve">
-                          📈
-                        </button>
-                      ` : ''}
-                      <button type="button" data-action="open-study" data-unit-id="${safeUnitId}" class="px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition-all">
-                        Open →
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              `;
-            }).join('')}
+            ${filtered.length > 0
+              ? filtered.map(unit => this.renderUnitCardHtml(unit, true)).join('')
+              : `<div class="col-span-full p-6 rounded-2xl border border-dashed border-slate-200 bg-white/60 text-xs text-slate-400 text-center">No units match the "${escapeHtml(this.selectedSubjectFilter)}" filter yet.</div>`}
           </div>
         </div>
       `;
@@ -5741,15 +6123,23 @@ Return strict raw JSON with:
       }
       const student = this.getStudent();
 
-      main.innerHTML = `<div id="quiz-container" class="py-4"></div>`;
+      const role = this.session?.role || 'guest';
+      main.innerHTML = `
+        ${role === 'parent' ? `
+          <div class="max-w-2xl mx-auto mt-2 p-3 rounded-2xl bg-indigo-50 border border-indigo-200 text-xs font-bold text-indigo-900 text-center">
+            👀 Parent Quiz Preview — Your answers will not be saved to ${escapeHtml(student.name)}'s score history.
+          </div>
+        ` : ''}
+        <div id="quiz-container" class="py-4"></div>
+      `;
 
       this.activeQuizRunner = new QuizRunner(unit, student, (attemptRecord) => {
-        if (!this.session && this.isSamplePreview) return;
+        if (!this.session || this.session.role === 'parent') return;
         if (!unit.attempts) unit.attempts = [];
         unit.attempts.push(attemptRecord);
         this.saveUnits();
 
-        if (this.session?.provider === 'firebase' && this.session.familyCode) {
+        if (this.session?.provider === 'firebase' && this.session.familyCode && !this.session.lockedHandoff) {
           FirebaseAuthAdapter.getValidIdToken()
             .then(tok => FirestoreSyncClient.syncUnitAttempts(this.session.familyCode, unit, tok))
             .then(res => {
@@ -5767,7 +6157,12 @@ Return strict raw JSON with:
             lockedJokes[0].unlocked = true;
           }
         }
-      }, { allowShareToDad: !!this.session, allowViewProgression: !!this.session });
+      }, {
+        allowShareToDad: role === 'student' && !this.session?.lockedHandoff,
+        allowViewProgression: !!this.session,
+        role,
+        lockedHandoff: !!this.session?.lockedHandoff
+      });
 
       this.activeQuizRunner.start();
     }
@@ -5806,26 +6201,28 @@ Return strict raw JSON with:
       }
       const student = this.getStudent();
 
+      const isStudent = this.session?.role === 'student';
+
       main.innerHTML = `
         <div class="max-w-4xl mx-auto space-y-6">
           <div class="flex items-center justify-between">
             <button type="button" data-action="navigate" data-view="units" class="inline-flex items-center gap-2 text-sm font-bold text-slate-600 hover:text-slate-900 bg-white px-3.5 py-2 rounded-xl border border-slate-200 shadow-sm transition-all active:scale-95">
-              <span>←</span> Back to All Homework Units
+              <span>←</span> ${isStudent ? 'Back to Practice Area' : 'Back to Units'}
             </button>
             <div class="flex items-center gap-2">
-              ${this.session?.role === 'parent' ? `
+              ${!isStudent ? `
                 <button type="button" data-action="copy-share-link" data-unit-id="${escapeHtml(unit.id)}" class="px-3.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm">
                   <span>📤</span>
-                  <span>Send to ${escapeHtml(student.name)}</span>
+                  <span>Share to ${escapeHtml(student.name)}</span>
                 </button>
               ` : ''}
               <button type="button" data-action="open-study" data-unit-id="${escapeHtml(unit.id)}" class="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition-all shadow-sm">
-                Open Study Guide →
+                ${isStudent ? 'Open Study Guide →' : 'Preview Study Guide →'}
               </button>
             </div>
           </div>
 
-          ${renderUnitProgression(unit, student)}
+          ${renderUnitProgression(unit, student, isStudent)}
         </div>
       `;
     }
@@ -6359,21 +6756,25 @@ Return strict raw JSON with:
             </div>
           </div>
 
-          <div class="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
+          <div class="flex flex-wrap items-center justify-end gap-3 pt-3 border-t border-slate-100">
             <button type="button" data-action="navigate" data-view="upload" class="px-4 py-2.5 rounded-xl text-xs font-bold text-slate-500 hover:text-slate-800 transition-all">
               Cancel
             </button>
-            <button type="button" data-action="confirm-save-unit" class="px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold shadow-md transition-all active:scale-95 flex items-center gap-2">
-              <span>✓ Confirm &amp; Start Studying</span>
+            <button type="button" data-action="confirm-save-unit" data-status="draft" class="px-4 py-2.5 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs sm:text-sm font-bold transition-all active:scale-95">
+              📝 Save as Draft
+            </button>
+            <button type="button" data-action="confirm-save-unit" data-status="published" class="px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold shadow-md transition-all active:scale-95 flex items-center gap-2">
+              <span>✓ Publish &amp; Preview</span>
             </button>
           </div>
         </div>
       `;
     }
 
-    confirmAndSavePendingUnit() {
+    confirmAndSavePendingUnit(status = 'published') {
       if (!this.session || this.session.role !== 'parent') return;
       if (!window._pendingNewUnit) return;
+      window._pendingNewUnit.status = status === 'draft' ? 'draft' : 'published';
       const unit = sanitizeUnitObject(window._pendingNewUnit, this.currentStudentId, false);
       window._pendingNewUnit = null;
       if (!unit) return;
@@ -6393,6 +6794,10 @@ Return strict raw JSON with:
         this.switchStudent(unit.studentId);
       }
 
+      if (unit.status === 'draft') {
+        alert('Saved as Draft! This unit is hidden from your student until you click Publish.');
+      }
+
       this.openStudyUnit(unit.id);
     }
 
@@ -6400,27 +6805,26 @@ Return strict raw JSON with:
       if (!this.session || this.session.role !== 'parent') return;
       const unit = this.units.find(u => u.id === unitId && u.studentId === this.currentStudentId);
       if (!unit) return;
+      if (unit.status === 'draft') {
+        alert('This unit is currently a Draft. Publish it first so your student can open it from their Practice Area or link.');
+        return;
+      }
 
       const student = STUDENTS[unit.studentId] || this.getStudent();
-      let shareUrl = '';
+      const shareUrl = `${window.location.origin}${window.location.pathname}?unit=${encodeURIComponent(unit.id)}`;
 
-      const isInitial = INITIAL_UNITS.some(u => u.id === unit.id);
-      if (isInitial) {
-        shareUrl = `${window.location.origin}${window.location.pathname}?unit=${encodeURIComponent(unit.id)}`;
-      } else {
-        const unitCopy = sanitizeUnitObject(unit, unit.studentId, true);
-        if (!unitCopy) return;
-        delete unitCopy.attempts;
-        delete unitCopy.sourcePages;
-        delete unitCopy.sourcePhotoUrl;
-        const jsonStr = JSON.stringify(unitCopy);
-        const base64Str = btoa(unescape(encodeURIComponent(jsonStr)));
-        shareUrl = `${window.location.origin}${window.location.pathname}#unit_data=${base64Str}`;
+      if (navigator.share) {
+        navigator.share({
+          title: 'DadWork Study Guide',
+          text: 'New study unit ready in DadWork! Open and sign in with your PIN.',
+          url: shareUrl
+        }).catch(() => {});
+        return;
       }
 
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(shareUrl).then(() => {
-          alert(`Link copied to clipboard for ${student.name}!\n\nSend this link to their iPad, phone, or laptop.`);
+          alert(`Secure link copied for ${student.name}!\n\nWhen they open it and sign in with their PIN, it will jump straight to this unit.`);
         }).catch(() => {
           prompt(`Copy this link to send to ${student.name}:`, shareUrl);
         });
@@ -6429,24 +6833,43 @@ Return strict raw JSON with:
       }
     }
 
+    async toggleUnitStatus(unitId) {
+      if (this.session?.role !== 'parent') return;
+      const unit = this.units.find(u => u.id === unitId);
+      if (!unit) return;
+      unit.status = unit.status === 'draft' ? 'published' : 'draft';
+      unit.updatedAt = new Date().toISOString();
+      this.saveUnits();
+      this.renderCurrentView();
+      if (this.session.provider === 'firebase' && this.session.familyCode) {
+        try {
+          const idToken = await FirebaseAuthAdapter.getValidIdToken();
+          await FirestoreSyncClient.upsertUnit(this.session.familyCode, unit, idToken);
+        } catch (err) {
+          alert(`Updated locally, but cloud sync failed: ${sanitizeErrorMessage(err?.message)}`);
+        }
+      }
+    }
+
     shareResultToDad(unitId, attemptNumber) {
       if (!this.session) return;
-      const scopedId = this.session.role === 'student'
+      const isStudent = this.session.role === 'student';
+      const scopedId = isStudent
         ? normalizeStudentId(this.session.studentId)
         : this.currentStudentId;
-      const unit = this.units.find(u => u.id === unitId && u.studentId === scopedId);
+      const unit = this.units.find(u => u.id === unitId && u.studentId === scopedId && (!isStudent || (u.status || 'published') === 'published'));
       if (!unit) return;
       const att = unit.attempts?.[attemptNumber - 1] || unit.attempts?.[unit.attempts.length - 1];
       if (!att) return;
 
       const student = this.getStudent();
-      const message = `Dad! ${student.name} just finished "${unit.title}"!\nScore: ${att.percentage}% (${att.score}/${att.total})\nTime: ${Math.floor(att.timeSeconds / 60)}m ${att.timeSeconds % 60}s\nPacing: ${att.pacingVerdict}\nFeedback: "${att.dadFeedback}"`;
+      const message = `Hi! ${student.name} just finished "${unit.title}" in DadWork!\nScore: ${att.percentage}% (${att.score}/${att.total})\nTime: ${Math.floor(att.timeSeconds / 60)}m ${att.timeSeconds % 60}s\nPacing: ${att.pacingVerdict}\nFeedback: "${att.dadFeedback}"`;
 
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(message).then(() => {
-          alert(`Copied quiz result to clipboard!\n\nYou can now text or message this directly to Dad.`);
+          alert(`Copied quiz result to clipboard!\n\nYou can now text or message this to your parent.`);
         }).catch(() => {
-          prompt('Copy this message to text Dad:', message);
+          prompt('Copy this message to share with your parent:', message);
         });
       } else {
         prompt('Copy this message to text Dad:', message);
@@ -6512,7 +6935,9 @@ Return strict raw JSON with:
                   </div>
                 ` : `
                   <div class="text-xs text-slate-400 italic">
-                    Complete a quiz unit with 80% or better to reveal this groan-worthy Dad Joke!
+                    ${this.session?.role === 'parent'
+                      ? `${escapeHtml(student.name)} unlocks this joke by scoring 80%+ on a quiz unit.`
+                      : 'Complete a quiz unit with 80% or better to reveal this groan-worthy Dad Joke!'}
                   </div>
                 `}
               </div>
@@ -6656,7 +7081,7 @@ Return strict raw JSON with:
                 Export Active Profile (JSON)
               </button>
               <button type="button" data-action="reset-defaults" class="px-4 py-2 rounded-xl text-rose-600 hover:bg-rose-50 font-bold text-xs transition-all">
-                Reset to Sample Data
+                Reset All Sample Data
               </button>
             </div>
           </div>
@@ -7138,6 +7563,14 @@ Return strict raw JSON with:
             </div>
           </div>
 
+          <div>
+            <label class="block text-xs font-bold text-slate-700 mb-1">Visibility Status</label>
+            <select id="edit-unit-status" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
+              <option value="published" ${unit.status !== 'draft' ? 'selected' : ''}>✓ Published (Visible in Student Practice Area)</option>
+              <option value="draft" ${unit.status === 'draft' ? 'selected' : ''}>📝 Draft (Parent Only)</option>
+            </select>
+          </div>
+
           <div class="flex items-center justify-end gap-2 pt-2">
             <button type="button" data-action="close-modal" class="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50">
               Cancel
@@ -7158,6 +7591,7 @@ Return strict raw JSON with:
       const titleInput = document.getElementById('edit-unit-title');
       const subjectInput = document.getElementById('edit-unit-subject');
       const gradeInput = document.getElementById('edit-unit-grade');
+      const statusInput = document.getElementById('edit-unit-status');
       const errBox = document.getElementById('edit-unit-error');
 
       const cleanTitle = sanitizePiiText(String(titleInput?.value || '')).trim().slice(0, 140);
@@ -7171,10 +7605,12 @@ Return strict raw JSON with:
 
       const cleanSubject = sanitizePiiText(String(subjectInput?.value || 'General Studies')).trim().slice(0, 60) || 'General Studies';
       const cleanGrade = sanitizePiiText(String(gradeInput?.value || '')).trim().slice(0, 40);
+      const cleanStatus = statusInput?.value === 'draft' ? 'draft' : 'published';
 
       unit.title = cleanTitle;
       unit.subject = cleanSubject;
       unit.gradeLevel = cleanGrade;
+      unit.status = cleanStatus;
       unit.updatedAt = new Date().toISOString();
 
       this.saveUnits();

@@ -5,6 +5,7 @@
   - [ADR-003-Public-HomePage-MVP-and-Firebase-Auth-Adapter.md](../02-Architecture/ADR-003-Public-HomePage-MVP-and-Firebase-Auth-Adapter.md)
   - [ADR-004-Firestore-Sync-and-Security-Rules.md](../02-Architecture/ADR-004-Firestore-Sync-and-Security-Rules.md)
   - [ADR-005-Cloud-Function-Student-Auth.md](../02-Architecture/ADR-005-Cloud-Function-Student-Auth.md)
+  - [ADR-006-Practice-Area-Distribution-and-Handoff.md](../02-Architecture/ADR-006-Practice-Area-Distribution-and-Handoff.md)
 
 ---
 
@@ -31,7 +32,9 @@ Designed for parents/guardians (18+) to manage the family account, upload homewo
 | **⚡ Quick Test Family Button** | 1-click button (`Create Test Parent + Student Accounts`) that seeds a test family (`parent@dadwork.test` / `DadWorkTest123!`, Family Code `DAD-2026`, Elementary PIN `1111`, Middle School PIN `2222`) so you can test both portals immediately. |
 | **Parent Header & Controls** | Shows **Viewing: [Profile] ⇄ Switch**, **Add Homework Packet**, **Settings**, **Family Code** badge, and **Sign Out**. |
 | **Parent Settings (`settings`)** | Shows **Cloud Sync Active** status + **Sync Now** button, lets parents update 4-digit Student PINs (synced to Firestore), save a **Google Gemini Vision API Key**, customize local display nicknames, and export/reset profile data. |
-| **Edit & Delete Units** | Parents can click **✏️ Edit** (to update title, subject, or grade level) or **🗑️ Delete** on any unit card or inside Study View, syncing changes directly to Firestore. |
+| **Edit & Delete Units** | Parents can click **✏️ Edit** (to update title, subject, grade level, or Draft/Published visibility) or **🗑️ Delete** on any unit card or inside Study View, syncing changes directly to Firestore. |
+| **📱 Hand to Child & Hand Back Lockout** | Parents can click **📱 Hand to Child** in the header to lock parent controls, clear parent tokens, and switch into the child's Practice Area. Exiting requires clicking **🔒 Hand Back to Parent** and re-entering the parent email & password. |
+| **Draft → Publish & Print PDF** | New units can be saved as **📝 Draft** (parent-only) or **✓ Published**; Study View includes **🖨️ Print / PDF** and **📤 Share** (`?unit=` deep link). |
 
 ---
 
@@ -41,7 +44,8 @@ Designed for elementary and middle-school students with strict role isolation.
 
 | Element | What It Does |
 |---|---|
-| **Student Login (`student-auth`)** | Student enters the parent-provided **Family Code** (e.g., `DAD-2026`), selects their grade profile (`Elementary` or `Middle School`), and enters their **4-digit PIN**. |
+| **Student Login (`student-auth`)** | Student enters the parent-provided **Family Code** (e.g., `DAD-7K9P2M`), selects their grade profile (`Elementary` or `Middle School`), and enters their **4-digit PIN**. |
+| **🎯 Practice Area** | Default student landing view organizing published units into **🆕 New / To Do**, **📝 In Progress**, and **🏆 Mastered (80%+)** with subject filtering (`Math`, `Science`, etc.). |
 | **Locked-Down Student Views** | Students can access **Dashboard**, **My Units**, **Study Guides / Flashcards / Diagrams / Scratchpad**, **Quizzes**, **Progression Graphs**, and **Dad Joke Locker**. |
 | **Blocked Parent Controls** | Upload Homework, Settings, Profile Switching, Share Link Generation, and JSON Export are hidden and blocked at the router/controller level during student sessions. |
 
