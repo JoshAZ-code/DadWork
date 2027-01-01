@@ -12,8 +12,12 @@ const db = admin.firestore();
 
 const FAMILY_CODE_RE = /^DAD-[A-Z0-9]{4,8}$/;
 const PIN_RE = /^\d{4}$/;
-const VALID_STUDENT_IDS = new Set(['student_es', 'student_ms']);
+const STUDENT_ID_RE = /^(student_es|student_ms|student_hs|stu_[a-z0-9]{4,16})$/;
 const RESERVED_DEMO_CODES = new Set(['DAD-2026']);
+
+const MAX_STUDENTS = 4;
+const DUMMY_SALT = '0'.repeat(32);
+const DUMMY_HASH_HEX = '0'.repeat(64);
 
 const CODE_FAIL_LIMIT = 5;
 const IP_FAIL_LIMIT = 20;
@@ -41,6 +45,22 @@ function timingSafeHexEqual(expectedHex, actualHex) {
 
 function computeRemainingSeconds(lockedUntilMs, nowMs) {
   return Math.max(1, Math.ceil((lockedUntilMs - nowMs) / 1000));
+}
+
+function normalizeLevel(entry, studentId) {
+  if (entry && (entry.level === 'elementary' || entry.level === 'middle' || entry.level === 'high')) {
+    return entry.level;
+  }
+  const gb = String(entry?.gradeBand || '').toLowerCase();
+  if (gb.includes('high') || studentId === 'student_hs') return 'high';
+  if (gb.includes('middle') || studentId === 'student_ms') return 'middle';
+  return 'elementary';
+}
+
+function defaultGradeBandForLevel(level) {
+  if (level === 'high') return 'High School';
+  if (level === 'middle') return 'Middle School';
+  return 'Elementary School';
 }
 
 async function reserveAttemptSlot(codeBucketRef, ipBucketRef, nowMs) {
@@ -120,17 +140,16 @@ exports.verifyStudentPin = onRequest(
     }
 
     const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
-    if (typeof body.familyCode !== 'string' || typeof body.studentId !== 'string' || typeof body.pin !== 'string') {
-      res.status(400).json({ error: 'Enter a valid Family Code, student profile, and 4-digit PIN.' });
+    if (typeof body.familyCode !== 'string' || typeof body.pin !== 'string') {
+      res.status(400).json({ error: 'Enter a valid Family Code and 4-digit PIN.' });
       return;
     }
 
     const familyCode = body.familyCode.trim().toUpperCase();
-    const studentId = body.studentId.trim();
     const pin = body.pin.trim();
 
-    if (!FAMILY_CODE_RE.test(familyCode) || !VALID_STUDENT_IDS.has(studentId) || !PIN_RE.test(pin)) {
-      res.status(400).json({ error: 'Enter a valid Family Code, student profile, and 4-digit PIN.' });
+    if (!FAMILY_CODE_RE.test(familyCode) || !PIN_RE.test(pin)) {
+      res.status(400).json({ error: 'Enter a valid Family Code and 4-digit PIN.' });
       return;
     }
 
@@ -140,7 +159,7 @@ exports.verifyStudentPin = onRequest(
     }
 
     const nowMs = Date.now();
-    const codeBucketRef = db.collection('authRateLimits').doc(`${familyCode}_${studentId}`);
+    const codeBucketRef = db.collection('authRateLimits').doc(familyCode);
     const ipBucketRef = db.collection('authRateLimits').doc(`ip_${getClientIpHash(req)}`);
 
     try {
@@ -157,35 +176,71 @@ exports.verifyStudentPin = onRequest(
 
       const famSnap = await db.collection('families').doc(familyCode).get();
       const famData = famSnap.exists ? famSnap.data() : null;
-      const studentEntry = famData && famData.students ? famData.students[studentId] : null;
-      const salt = famData && typeof famData.salt === 'string' ? famData.salt : '';
-      const expectedHex = studentEntry && typeof studentEntry.pinHash === 'string' ? studentEntry.pinHash : '';
+      const salt = (famData && typeof famData.salt === 'string' && famData.salt) ? famData.salt : DUMMY_SALT;
+      const actualHex = crypto.createHash('sha256').update(`${salt}:${pin}`, 'utf8').digest('hex');
 
-      let isValid = false;
-      if (salt && expectedHex) {
-        const actualHex = crypto.createHash('sha256').update(`${salt}:${pin}`, 'utf8').digest('hex');
-        isValid = timingSafeHexEqual(expectedHex, actualHex);
+      const rawEntries = (famData && famData.students && typeof famData.students === 'object')
+        ? Object.entries(famData.students)
+            .filter(([sid, v]) => STUDENT_ID_RE.test(sid) && v && typeof v === 'object')
+            .slice(0, MAX_STUDENTS)
+        : [];
+
+      let matchCount = 0;
+      let matchedStudentId = '';
+      let matchedEntry = null;
+
+      // Fixed 4-iteration constant-time scan across all slots (no early exit)
+      for (let i = 0; i < MAX_STUDENTS; i++) {
+        const pair = rawEntries[i];
+        const sid = pair ? pair[0] : '';
+        const entry = pair ? pair[1] : null;
+        const candidateHex = (entry && typeof entry.pinHash === 'string' && /^[0-9a-f]{64}$/i.test(entry.pinHash))
+          ? entry.pinHash
+          : DUMMY_HASH_HEX;
+        const hasValidEntry = Boolean(
+          famData && typeof famData.salt === 'string' && sid && entry &&
+          typeof entry.pinHash === 'string' && /^[0-9a-f]{64}$/i.test(entry.pinHash)
+        );
+        const hit = timingSafeHexEqual(candidateHex, actualHex);
+        if (hasValidEntry && hit) {
+          matchCount += 1;
+          matchedStudentId = sid;
+          matchedEntry = entry;
+        }
       }
 
-      if (!isValid) {
+      if (matchCount !== 1 || !matchedStudentId || !matchedEntry) {
         res.status(401).json({ error: 'Invalid family code or PIN.' });
         return;
       }
 
       await releaseSuccessSlot(codeBucketRef, ipBucketRef);
 
-      const uid = `stu:${familyCode}:${studentId}`;
+      const uid = `stu:${familyCode}:${matchedStudentId}`;
       const customToken = await admin.auth().createCustomToken(uid, {
         familyCode,
         role: 'student',
-        studentId
+        studentId: matchedStudentId
       });
+
+      const stripCtrl = (v) => (typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]/g, '').trim() : '');
+      const level = normalizeLevel(matchedEntry, matchedStudentId);
+      const gradeBand = (stripCtrl(matchedEntry.gradeBand) || defaultGradeBandForLevel(level)).slice(0, 40);
+      const nickname = stripCtrl(matchedEntry.nickname).slice(0, 24);
+      const avatarEmoji = stripCtrl(matchedEntry.avatarEmoji).slice(0, 16);
+      const interests = Array.isArray(matchedEntry.interests)
+        ? matchedEntry.interests.slice(0, 5).map(t => stripCtrl(t).slice(0, 32)).filter(Boolean)
+        : [];
 
       res.status(200).json({
         customToken,
         familyCode,
-        studentId,
-        gradeBand: String(studentEntry.gradeBand || (studentId === 'student_ms' ? 'Middle School' : 'Elementary School'))
+        studentId: matchedStudentId,
+        gradeBand,
+        level,
+        nickname,
+        avatarEmoji,
+        interests
       });
     } catch (err) {
       console.error('verifyStudentPin internal error:', err?.code || err?.name || 'unknown');

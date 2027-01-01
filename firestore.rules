@@ -7,7 +7,9 @@ service cloud.firestore {
     }
 
     function isValidStudentId(sid) {
-      return sid in ['student_es', 'student_ms'];
+      // Backward compatible with legacy IDs + demo student_hs + dynamic stu_<4-16 lowercase alnum>
+      return sid is string
+        && sid.matches('^(student_es|student_ms|student_hs|stu_[a-z0-9]{4,16})$');
     }
 
     function familyPath(familyCode) {
@@ -15,7 +17,6 @@ service cloud.firestore {
     }
 
     function isParentSession() {
-      // Uses .get() so standard parent tokens without custom 'role' claim evaluate cleanly
       return isSignedIn()
         && request.auth.token.get('role', '') != 'student';
     }
@@ -27,25 +28,53 @@ service cloud.firestore {
     }
 
     function isStudentOf(familyCode, studentId) {
-      // Uses .get() to avoid undefined-property evaluation errors on parent tokens
+      // Works seamlessly for both legacy IDs and dynamic stu_* IDs from verifyStudentPin claims
       return isSignedIn()
         && request.auth.token.get('role', '') == 'student'
         && request.auth.token.get('familyCode', '') == familyCode
         && request.auth.token.get('studentId', '') == studentId;
     }
 
+    function isValidInterestAtIndex(list, idx) {
+      return list.size() <= idx
+        || (list[idx] is string && list[idx].size() > 0 && list[idx].size() <= 32);
+    }
+
+    function isValidInterestsList(list) {
+      return list is list
+        && list.size() <= 5
+        && isValidInterestAtIndex(list, 0)
+        && isValidInterestAtIndex(list, 1)
+        && isValidInterestAtIndex(list, 2)
+        && isValidInterestAtIndex(list, 3)
+        && isValidInterestAtIndex(list, 4);
+    }
+
     function isValidStudentEntry(entry) {
       return entry is map
-        && entry.keys().hasOnly(['pinHash', 'gradeBand'])
-        && (!('pinHash' in entry) || (entry.pinHash is string && entry.pinHash.matches('^[0-9a-f]{64}$')))
-        && (!('gradeBand' in entry) || entry.gradeBand is string);
+        && entry.keys().hasOnly(['pinHash', 'gradeBand', 'level', 'nickname', 'avatarEmoji', 'interests'])
+        && 'pinHash' in entry
+        && entry.pinHash is string && entry.pinHash.matches('^[0-9a-f]{64}$')
+        && (!('gradeBand' in entry) || (entry.gradeBand is string && entry.gradeBand.size() <= 40))
+        && (!('level' in entry) || entry.level in ['elementary', 'middle', 'high'])
+        && (!('nickname' in entry) || (entry.nickname is string && entry.nickname.size() <= 24))
+        && (!('avatarEmoji' in entry) || (entry.avatarEmoji is string && entry.avatarEmoji.size() <= 16))
+        && (!('interests' in entry) || isValidInterestsList(entry.interests));
+    }
+
+    function isValidStudentAtIndex(students, keys, idx) {
+      return keys.size() <= idx
+        || (isValidStudentId(keys[idx]) && isValidStudentEntry(students[keys[idx]]));
     }
 
     function isValidStudentsMap(students) {
       return students is map
-        && students.keys().hasOnly(['student_es', 'student_ms'])
-        && (!('student_es' in students) || isValidStudentEntry(students.student_es))
-        && (!('student_ms' in students) || isValidStudentEntry(students.student_ms));
+        && students.size() >= 1
+        && students.size() <= 4
+        && isValidStudentAtIndex(students, students.keys(), 0)
+        && isValidStudentAtIndex(students, students.keys(), 1)
+        && isValidStudentAtIndex(students, students.keys(), 2)
+        && isValidStudentAtIndex(students, students.keys(), 3);
     }
 
     match /families/{familyCode} {
@@ -56,6 +85,8 @@ service cloud.firestore {
 
       allow create: if isParentSession()
         && familyCode.matches('^DAD-[A-Z0-9]{4,8}$')
+        && familyCode != 'DAD-2026'
+        && request.resource.data.keys().hasOnly(['ownerUid', 'familyCode', 'salt', 'emailMasked', 'students', 'createdAt', 'updatedAt'])
         && request.resource.data.ownerUid == request.auth.uid
         && request.resource.data.familyCode == familyCode
         && request.resource.data.salt is string
@@ -67,8 +98,10 @@ service cloud.firestore {
 
       allow update: if isParentSession()
         && resource.data.ownerUid == request.auth.uid
+        && request.resource.data.keys().hasOnly(['ownerUid', 'familyCode', 'salt', 'emailMasked', 'students', 'createdAt', 'updatedAt'])
         && request.resource.data.ownerUid == resource.data.ownerUid
         && request.resource.data.familyCode == resource.data.familyCode
+        && request.resource.data.salt == resource.data.salt
         && isValidStudentsMap(request.resource.data.students)
         && !('email' in request.resource.data)
         && !('emailHash' in request.resource.data)
@@ -79,7 +112,6 @@ service cloud.firestore {
         && resource.data.ownerUid == request.auth.uid;
 
       match /units/{unitId} {
-        // Parent reads all family units; student reads strictly their own profile's units
         allow read: if isFamilyOwner(familyCode)
           || isStudentOf(familyCode, resource.data.studentId);
 
@@ -89,7 +121,6 @@ service cloud.firestore {
 
         allow delete: if isFamilyOwner(familyCode);
 
-        // Owner has full update; scoped student may ONLY append/merge 'attempts' & 'updatedAt'
         allow update: if (
           isFamilyOwner(familyCode)
           && isValidStudentId(request.resource.data.studentId)

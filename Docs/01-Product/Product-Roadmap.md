@@ -33,7 +33,7 @@
 - **Parent Unit Management UI**: Add **Edit Unit** and **Delete Unit** controls in the Parent Dashboard/Units view (wiring to `FirestoreSyncClient.deleteUnit`).
 
 ### P1 — Core Differentiation & Public Family UX *(Stage 1 → Stage 2)*
-- **Flexible Child Profiles (1–N Kids)**: Replace the fixed 2-slot (`Elementary` / `Middle School`) pair with dynamic child profiles supporting custom grade bands and avatars while keeping minor PII isolated.
+- **Flexible Child Profiles (1–4 Kids Initially; 5+ in Future Backlog)**: Replace the fixed 2-slot (`Elementary` / `Middle School`) pair with dynamic child profiles (up to 4 per family for storage/architecture; 5+ queued in future backlog) supporting Elementary, Middle, and High School levels, cross-device non-PII nicknames, avatars (with student self-edit in a future Student Dashboard iteration), and unique 4-digit PINs.
 - **Interest-Driven Study Personalization ("Custom Learning Themes")**:
   - Allow parents upon signup (and in Settings) to define a set number of **non-PII personal interests/themes** per child (e.g., favorite sports teams, superheroes, games, books).
   - Automatically weave those saved interests into generated study guides, analogies, dad jokes, and quiz questions (both Gemini Vision and fallback builders).
